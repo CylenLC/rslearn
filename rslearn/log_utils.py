@@ -32,6 +32,8 @@ def get_logger(name: str) -> logging.Logger:
 def redact_remote_error(message: str) -> str:
     """Remove URLs and credential fields from remote raster diagnostics."""
     message = re.sub(r"(?i)(?:https?|ftp|az|s3)://[^\s<>\"']+", "[URL]", message)
+    # GDAL sometimes reports only the file name with its original query string.
+    message = re.sub(r"(?i)(\.tiff?)\?[^\s<>\"']+", r"\1?[QUERY]", message)
     message = re.sub(
         r"(?im)\b(?:authorization|x-api-key|proxy-authorization)\s*[:=][^\r\n]+",
         "[AUTH HEADER]",

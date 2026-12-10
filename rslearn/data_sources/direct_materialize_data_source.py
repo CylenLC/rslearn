@@ -196,6 +196,19 @@ class DirectMaterializeDataSource(DataSource[ItemType], TileStore, Generic[ItemT
             ) as vrt:
                 return vrt.read(), src_nodata
 
+    def _read_asset(
+        self,
+        item: ItemType,
+        asset_key: str,
+        projection: Projection,
+        bounds: PixelBounds,
+        resampling: Resampling,
+    ) -> tuple[npt.NDArray[Any], float | None]:
+        """Read an asset into the requested output grid."""
+        return self._read_raster_from_url(
+            self.get_asset_url(item, asset_key), projection, bounds, resampling
+        )
+
     @override
     def get_raster_metadata(
         self, layer_name: str, item: Item, bands: list[str]
@@ -235,12 +248,9 @@ class DirectMaterializeDataSource(DataSource[ItemType], TileStore, Generic[ItemT
         # Get the asset key for the requested bands
         asset_key = self._get_asset_key_by_bands(bands)
 
-        # Get the asset URL from the subclass
-        asset_url = self.get_asset_url(typed_item, asset_key)
-
         # Read the raster data
-        raw_data, src_nodata = self._read_raster_from_url(
-            asset_url, projection, bounds, resampling
+        raw_data, src_nodata = self._read_asset(
+            typed_item, asset_key, projection, bounds, resampling
         )
 
         # Cache nodata for get_raster_metadata.

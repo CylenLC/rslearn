@@ -521,7 +521,10 @@ def test_sentinel1_retries_and_resumes_by_group(
         if idx == 1 and fail:
             logging.getLogger("rasterio._env").warning("HTTP 503 for %s", url)
             try:
-                raise OSError(f"short range read for {url}")
+                raise OSError(
+                    f"short range read for {url} and "
+                    "iw-vv.rtc.tiff?st=start&se=expiry&skoid=identity&sig=private-sas"
+                )
             except OSError as exc:
                 raise RuntimeError("Read failed") from exc
         return np.full((1, 4, 4), idx + 1, dtype=np.float32), 0
@@ -549,6 +552,8 @@ def test_sentinel1_retries_and_resumes_by_group(
     assert not window.is_layer_completed(layer_name, 1)
     assert "private-sas" not in str(caught.value)
     assert "private-sas" not in caplog.text
+    assert "skoid=" not in caplog.text
+    assert "iw-vv.rtc.tiff?[QUERY]" in caplog.text
     assert "short range read" in caplog.text
 
     fail = False

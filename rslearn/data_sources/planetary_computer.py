@@ -5,15 +5,23 @@ import tempfile
 import warnings
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
+import affine
 import numpy as np
 import numpy.typing as npt
 import planetary_computer
 import rasterio
 import requests
 import xarray as xr
+from planetary_computer import sas
+from rasterio.enums import Resampling
+from rasterio.errors import RasterioError
+from rasterio.vrt import WarpedVRT
+from rasterio.windows import Window as RasterioWindow
 from typing_extensions import override
 from upath import UPath
 
@@ -25,7 +33,7 @@ from rslearn.data_sources.direct_materialize_data_source import (
 from rslearn.data_sources.stac import SourceItem, StacDataSource
 from rslearn.log_utils import get_logger
 from rslearn.tile_stores import TileStoreWithLayer
-from rslearn.utils.geometry import STGeometry
+from rslearn.utils.geometry import PixelBounds, Projection, STGeometry
 from rslearn.utils.interpolation import NODATA_VALUE, interpolate_to_grid
 from rslearn.utils.raster_array import RasterArray, RasterMetadata
 from rslearn.utils.raster_format import get_raster_projection_and_bounds
@@ -37,6 +45,14 @@ logger = get_logger(__name__)
 
 # Max limit accepted by Planetary Computer API.
 PLANETARY_COMPUTER_LIMIT = 1000
+
+
+def _sas_time_remaining(url: str) -> timedelta | None:
+    """Read the expiry in a signed Azure URL, if present."""
+    expiry = parse_qs(urlparse(url).query).get("se")
+    if not expiry:
+        return None
+    return datetime.fromisoformat(expiry[0]) - datetime.now(UTC)
 
 
 class PlanetaryComputerStacClient(StacClient):
@@ -781,6 +797,8 @@ class Sentinel1(PlanetaryComputer):
 
     COLLECTION_NAME = "sentinel-1-rtc"
     materialize_by_group = True
+    SAS_REFRESH_MARGIN = timedelta(minutes=10)
+    READ_BLOCK_SIZE = 1024
 
     def __init__(
         self,
@@ -819,6 +837,109 @@ class Sentinel1(PlanetaryComputer):
             context=context,
             **kwargs,
         )
+
+    @override
+    def get_asset_url(self, item: SourceItem, asset_key: str) -> str:
+        """Sign the asset and refresh the SDK cache when expiry is near."""
+        url = super().get_asset_url(item, asset_key)
+        remaining = _sas_time_remaining(url)
+        if remaining is None or remaining >= self.SAS_REFRESH_MARGIN:
+            return url
+
+        parsed = urlparse(url)
+        if not (parsed.hostname or "").endswith(".blob.core.windows.net"):
+            return url
+        account, container = sas.parse_blob_url(parsed)
+        # SDK signing refreshes its cache only in the last minute and returns
+        # pre-signed URLs unchanged. Clear only this container and sign its asset.
+        sas.TOKEN_CACHE.pop(f"{sas.Settings.get().sas_url}/{account}/{container}", None)
+        unsigned = parsed._replace(query="", fragment="").geturl()
+        url = planetary_computer.sign(unsigned)
+        remaining = _sas_time_remaining(url)
+        if remaining is None or remaining <= timedelta(0):
+            raise RuntimeError("Planetary Computer did not return a valid SAS")
+        return url
+
+    @override
+    def _read_asset(
+        self,
+        item: SourceItem,
+        asset_key: str,
+        projection: Projection,
+        bounds: PixelBounds,
+        resampling: Resampling,
+    ) -> tuple[npt.NDArray[Any], float | None]:
+        width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+        block_size = self.READ_BLOCK_SIZE
+        if width <= block_size and height <= block_size:
+            return super()._read_asset(item, asset_key, projection, bounds, resampling)
+
+        # Keep one destination grid for the entire asset. Reopen the source and
+        # VRT only when the signature changes, preserving GDAL's read cache.
+        transform = affine.Affine(
+            projection.x_resolution,
+            0,
+            bounds[0] * projection.x_resolution,
+            0,
+            projection.y_resolution,
+            bounds[1] * projection.y_resolution,
+        )
+        with ExitStack() as stack:
+            opened_url = None
+            vrt: WarpedVRT
+            result = None
+            nodata = None
+
+            def read_block(url: str, block: RasterioWindow) -> npt.NDArray[Any]:
+                nonlocal opened_url, vrt, nodata
+                if url != opened_url:
+                    stack.close()
+                    src = stack.enter_context(rasterio.open(url))
+                    vrt = stack.enter_context(
+                        WarpedVRT(
+                            src,
+                            crs=projection.crs,
+                            transform=transform,
+                            width=width,
+                            height=height,
+                            resampling=resampling,
+                        )
+                    )
+                    nodata = src.nodata
+                    opened_url = url
+                return vrt.read(window=block)
+
+            for y in range(0, height, block_size):
+                for x in range(0, width, block_size):
+                    block = RasterioWindow(
+                        x, y, min(block_size, width - x), min(block_size, height - y)
+                    )
+                    url = self.get_asset_url(item, asset_key)
+                    try:
+                        pixels = read_block(url, block)
+                    except RasterioError:
+                        remaining = _sas_time_remaining(url)
+                        if remaining is None or remaining >= self.SAS_REFRESH_MARGIN:
+                            raise
+                        renewed_url = self.get_asset_url(item, asset_key)
+                        if renewed_url == url:
+                            raise
+                        logger.info(
+                            "Retrying Sentinel-1 %s %s block (%d, %d) with a refreshed SAS",
+                            item.name,
+                            asset_key,
+                            x,
+                            y,
+                        )
+                        pixels = read_block(renewed_url, block)
+                    if result is None:
+                        result = np.empty(
+                            (pixels.shape[0], height, width), dtype=pixels.dtype
+                        )
+                    result[:, y : y + pixels.shape[1], x : x + pixels.shape[2]] = pixels
+
+        assert result is not None
+        return result, nodata
 
 
 class Naip(PlanetaryComputer):

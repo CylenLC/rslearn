@@ -1,11 +1,19 @@
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
+import affine
 import numpy as np
 import pytest
+import rasterio
+from planetary_computer import sas
+from rasterio.enums import Resampling
+from rasterio.errors import RasterioIOError
+from rasterio.vrt import WarpedVRT
 
 from rslearn.config import BandSetConfig, DType, LayerConfig, LayerType
+from rslearn.const import WGS84_PROJECTION
 from rslearn.data_sources import DataSourceContext
 from rslearn.data_sources.planetary_computer import (
     CopDemGlo30,
@@ -13,10 +21,12 @@ from rslearn.data_sources.planetary_computer import (
     Hls2S30,
     LandsatC2L2,
     PlanetaryComputer,
+    Sentinel1,
     Sentinel2,
     Sentinel3SlstrLST,
 )
 from rslearn.data_sources.stac import SourceItem
+from rslearn.utils.geometry import Projection, STGeometry
 from rslearn.utils.stac import StacAsset, StacItem
 
 
@@ -279,3 +289,96 @@ def test_sentinel3_slstr_lst_estimates_pixel_spacing() -> None:
     lons, lats = np.meshgrid(10 + 0.01 * np.arange(200), 59 + 0.01 * np.arange(100))
     data_source = Sentinel3SlstrLST()
     assert data_source._estimate_grid_resolution(lons, lats) == pytest.approx(0.01)
+
+
+def test_sentinel1_refreshes_near_expiry_sas(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = Sentinel1(band_names=["vv"])
+    base_url = "https://example.blob.core.windows.net/sentinel1/asset.tiff"
+    now = datetime.now(UTC)
+    stale = f"{base_url}?se={(now + timedelta(minutes=3)).strftime('%Y-%m-%dT%H:%M:%SZ')}&sig=stale"
+    fresh = f"{base_url}?se={(now + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')}&sig=fresh"
+    item = SourceItem("scene", cast(STGeometry, None), {"vv": stale}, {})
+    cache_key = f"{sas.Settings.get().sas_url}/example/sentinel1"
+    token_cache = {cache_key: object(), "other-container": object()}
+    monkeypatch.setattr(sas, "TOKEN_CACHE", token_cache)
+
+    with patch("planetary_computer.sign", side_effect=[stale, fresh]) as sign:
+        assert source.get_asset_url(item, "vv") == fresh
+        assert [call.args[0] for call in sign.call_args_list] == [stale, base_url]
+    assert set(token_cache) == {"other-container"}
+
+
+def test_sentinel1_chunked_read_recovers_expired_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "rtc.tif"
+    transform = affine.Affine(0.01, 0, -120, 0, -0.01, 46)
+    bounds = (-12001, -4601, -11991, -4594)
+    projection = Projection(WGS84_PROJECTION.crs, 0.01, -0.01)
+    pixels = np.arange(1, 65, dtype=np.float32).reshape(8, 8)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=8,
+        height=8,
+        count=1,
+        dtype="float32",
+        crs=projection.crs,
+        transform=transform,
+        nodata=-999,
+    ) as dst:
+        dst.write(pixels, 1)
+
+    source = Sentinel1(band_names=["vv"])
+    source.READ_BLOCK_SIZE = 4
+    resampling = Resampling.bilinear
+    expected, expected_nodata = source._read_raster_from_url(
+        str(path), projection, bounds, resampling
+    )
+    expired = "https://example.invalid/first.tiff?se=2000-01-01T00:00:00Z"
+    renewed = "https://example.invalid/second.tiff?se=2099-01-01T00:00:00Z"
+    active_url = expired
+    opens = []
+    blocks = []
+    open_raster = rasterio.open
+
+    def open_local_raster(url):
+        opens.append(url)
+        return open_raster(path)
+
+    class SimulatedVRT:
+        def __init__(self, *args, **kwargs):
+            self.vrt = WarpedVRT(*args, **kwargs)
+
+        def __enter__(self):
+            self.vrt.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.vrt.__exit__(*args)
+
+        def read(self, *, window):
+            nonlocal active_url
+            blocks.append((window.col_off, window.row_off))
+            if len(blocks) == 2:
+                active_url = renewed
+                raise RasterioIOError("Range read failed")
+            return self.vrt.read(window=window)
+
+    monkeypatch.setattr(source, "get_asset_url", lambda item, key: active_url)
+    monkeypatch.setattr(rasterio, "open", open_local_raster)
+    monkeypatch.setattr(
+        "rslearn.data_sources.planetary_computer.WarpedVRT", SimulatedVRT
+    )
+    actual, nodata = source._read_asset(
+        SourceItem("scene", cast(STGeometry, None), {}, {}),
+        "vv",
+        projection,
+        bounds,
+        resampling,
+    )
+    np.testing.assert_array_equal(actual, expected)
+    assert nodata == expected_nodata
+    assert opens == [expired, renewed]
+    assert blocks == [(0, 0), (4, 0), (4, 0), (8, 0), (0, 4), (4, 4), (8, 4)]
