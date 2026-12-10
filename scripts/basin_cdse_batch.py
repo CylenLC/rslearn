@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Sequential S1/S2 + CDSE Landsat L1 basin materialization and verified OSS copy.
+
+Requires the rslearn environment plus requests, rasterio, numpy and filelock.
+Secrets are read only from environment variables. See basin_cdse_batch.md.
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+from datetime import datetime, timedelta
+
+import numpy as np
+import rasterio
+from affine import Affine
+from filelock import FileLock
+from rasterio.warp import Resampling, reproject, transform_bounds
+from rasterio.windows import Window, bounds as window_bounds, from_bounds
+import requests
+
+
+STAC = "https://stac.dataspace.copernicus.eu/v1"
+COLLECTION = "landsat-c2-l1-oli-tirs"
+M2M = "https://m2m.cr.usgs.gov/api/api/json/stable/"
+BANDS = [f"B{i}" for i in range(1, 12)]
+BAND_DIR = "_".join(BANDS)
+PROTOCOL = "cdse-l1-native-dn-nearest-v1"
+
+
+def atomic_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".part")
+    tmp.write_text(json.dumps(value, indent=2))
+    tmp.replace(path)
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def stamp(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def http(method, url, **kwargs):
+    """Retry transient failures, without logging signed URLs or response bodies."""
+    for attempt in range(5):
+        try:
+            r = requests.request(method, url, timeout=(20, 180), **kwargs)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 4:
+                time.sleep(min(30, 2 ** attempt * 2))
+                continue
+            if not r.ok:
+                raise RuntimeError(f"HTTP {r.status_code} from {url.split('?')[0].split('/')[2]}")
+            return r
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == 4:
+                raise RuntimeError("Network request failed after retries") from None
+            time.sleep(2 ** attempt)
+
+
+class Services:
+    def __init__(self, cache):
+        self.cache = cache
+        self.m2m_auth = None
+        self.oauth = None
+        self.oauth_until = 0
+
+    def api(self, endpoint, payload, reauthenticated=False):
+        if self.m2m_auth is None:
+            j = http("POST", M2M + "login-token", json={
+                "username": os.environ["M2M_USERNAME"],
+                "token": os.environ["M2M_TOKEN"],
+            }).json()
+            if j.get("errorCode") or not j.get("data"):
+                raise RuntimeError("M2M login failed; check token and account authorization")
+            self.m2m_auth = j["data"]
+        for attempt in range(2):
+            j = http("POST", M2M + endpoint, json=payload,
+                     headers={"X-Auth-Token": self.m2m_auth}).json()
+            if j.get("errorCode") in ("AUTH_EXPIRED", "AUTH_INVALID", "AUTH_UNAUTHORIZED") and not reauthenticated:
+                self.m2m_auth = None
+                return self.api(endpoint, payload, reauthenticated=True)
+            if j.get("errorCode"):
+                raise RuntimeError(f"M2M {endpoint}: {j['errorCode']}")
+            return j["data"]
+
+    def metadata(self, product):
+        directory = self.cache / "mtl" / product
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{product}_MTL.txt"
+        with FileLock(str(path) + ".lock"):
+            if not path.exists():
+                filters = self.api("dataset-filters", {"datasetName": "landsat_ot_c2_l1"})
+                field = next(x["id"] for x in filters
+                             if x["fieldLabel"] == "Landsat Product Identifier L1")
+                found = self.api("scene-search", {
+                    "datasetName": "landsat_ot_c2_l1", "maxResults": 10,
+                    "sceneFilter": {"metadataFilter": {
+                        "filterType": "value", "filterId": field,
+                        "operand": "=", "value": product,
+                    }},
+                })["results"]
+                found = [x for x in found if x["displayId"] == product]
+                if len(found) != 1:
+                    raise RuntimeError(f"No unique M2M match for {product}")
+                options = self.api("download-options", {
+                    "datasetName": "landsat_ot_c2_l1", "entityIds": [found[0]["entityId"]],
+                })
+                entries = [s for o in options for s in o.get("secondaryDownloads") or []
+                           if s.get("displayId", "").upper() == product + "_MTL.TXT"]
+                if not entries:
+                    raise RuntimeError(f"No individual MTL download option for {product}")
+                entry = entries[0]
+                label = "mtl_" + hashlib.sha256(product.encode()).hexdigest()[:16]
+                result = self.api("download-request", {"label": label, "downloads": [{
+                    "entityId": entry["entityId"], "productId": entry["id"],
+                }]})
+                ready = result.get("availableDownloads") or []
+                for _ in range(30):
+                    if ready:
+                        break
+                    time.sleep(5)
+                    result = self.api("download-retrieve", {"label": label})
+                    ready = [x for x in (result.get("available") or []) +
+                             (result.get("requested") or []) if x.get("url")]
+                if not ready:
+                    raise RuntimeError("MTL download not ready after 150 seconds")
+                content = http("GET", ready[0]["url"]).text
+                self.parse_mtl(content, product)
+                tmp = path.with_suffix(".part")
+                tmp.write_text(content)
+                tmp.replace(path)
+            return self.parse_mtl(path.read_text(), product), path
+
+    @staticmethod
+    def parse_mtl(text, product):
+        values = {k: v.strip().strip('"') for k, v in re.findall(
+            r"^\s*([A-Z0-9_]+)\s*=\s*([^\n]+)", text, re.M)}
+        if values.get("LANDSAT_PRODUCT_ID") != product:
+            raise RuntimeError("MTL product mismatch or non-MTL response")
+        required = ["SUN_ELEVATION"]
+        for b in range(1, 12):
+            prefixes = ("REFLECTANCE_MULT", "REFLECTANCE_ADD") if b < 10 else (
+                "RADIANCE_MULT", "RADIANCE_ADD", "K1_CONSTANT", "K2_CONSTANT")
+            required += [f"{p}_BAND_{b}" for p in prefixes]
+        for key in required:
+            float(values[key])
+        return values
+
+    def bearer(self):
+        if time.time() >= self.oauth_until:
+            j = http("POST", "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/"
+                     "protocol/openid-connect/token", data={
+                         "grant_type": "client_credentials",
+                         "client_id": os.environ["SH_CLIENT_ID"],
+                         "client_secret": os.environ["SH_CLIENT_SECRET"],
+                     }).json()
+            self.oauth = j["access_token"]
+            self.oauth_until = time.time() + int(j.get("expires_in", 300)) - 30
+        return self.oauth
+
+    def scenes(self, bbox, period):
+        # Cache metadata by exact search extent/time, not signed response URLs.
+        query = {"collections": [COLLECTION], "bbox": list(bbox),
+                 "datetime": "/".join(period), "limit": 100}
+        key = hashlib.sha256(json.dumps(query, sort_keys=True).encode()).hexdigest()
+        path = self.cache / "search" / (key + ".json")
+        if path.exists():
+            return json.loads(path.read_text())
+        features = []
+        url, method, body = STAC + "/search", "POST", query
+        while url:
+            j = http(method, url, **({"json": body} if method == "POST" else {})).json()
+            features += j.get("features", [])
+            links = [x for x in j.get("links", []) if x.get("rel") == "next"]
+            if not links:
+                break
+            link = links[0]
+            url, method, body = link["href"], link.get("method", "GET"), link.get("body", query)
+        start, end = map(stamp, period)
+        features = [x for x in features if x["id"].startswith(("LC08_L1TP_", "LC09_L1TP_"))
+                    and start <= stamp(x["properties"]["datetime"]) < end]
+        features.sort(key=lambda x: (x["properties"].get("eo:cloud_cover", 100), x["id"]))
+        # Prefer newest processing version per satellite/path/row/acquisition.
+        latest = {}
+        for x in features:
+            p = x["id"].split("_")
+            identity = tuple(p[:4])
+            if identity not in latest or x["id"] > latest[identity]["id"]:
+                latest[identity] = x
+        features = sorted(latest.values(), key=lambda x: (
+            x["properties"].get("eo:cloud_cover", 100), x["id"]))
+        atomic_json(path, features)
+        return features
+
+    def process(self, scene, bands, crs, transform, window):
+        box = window_bounds(window, transform)
+        date = stamp(scene["properties"]["datetime"])
+        names = [f"B{b:02d}" for b in bands]
+        units = ["REFLECTANCE" if b < 10 else "BRIGHTNESS_TEMPERATURE" for b in bands]
+        script = """//VERSION=3
+function setup(){return {input:[{bands:BANDS,units:UNITS}],mosaicking:"TILE",
+output:{id:"default",bands:COUNT,sampleType:"FLOAT32"}};}
+function preProcessScenes(c){c.scenes.tiles=c.scenes.tiles.filter(
+function(t){return t.landsatOliTirsProductId===PRODUCT;});return c;}
+function evaluatePixel(s){return s.length ? VALUES : Array(COUNT).fill(0);}
+function updateOutputMetadata(s,i,o){o.userData={scenes:s.tiles};}
+""".replace("BANDS", json.dumps(names + ["dataMask"])).replace(
+            "UNITS", json.dumps(units + ["DN"])).replace("COUNT", str(len(names) + 1)).replace(
+            "PRODUCT", json.dumps(scene["id"])).replace(
+            "VALUES", "[" + ",".join("s[0]." + x for x in names + ["dataMask"]) + "]")
+        request = {
+            "input": {"bounds": {"bbox": list(box), "properties": {
+                "crs": f"http://www.opengis.net/def/crs/EPSG/0/{crs.to_epsg()}"}},
+                "data": [{"type": "landsat-ot-l1", "dataFilter": {"timeRange": {
+                    "from": (date - timedelta(seconds=1)).isoformat(),
+                    "to": (date + timedelta(seconds=1)).isoformat()}},
+                    "processing": {"upsampling": "NEAREST", "downsampling": "NEAREST"}}]},
+            "output": {"width": int(window.width), "height": int(window.height), "responses": [
+                {"identifier": "default", "format": {"type": "image/tiff"}},
+                {"identifier": "userdata", "format": {"type": "application/json"}}]},
+            "evalscript": script,
+        }
+        response = http("POST", "https://sh.dataspace.copernicus.eu/process/v1", json=request,
+                        headers={"Authorization": "Bearer " + self.bearer(),
+                                 "Accept": "application/tar"})
+        image, metadata = None, None
+        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:*") as archive:
+            for member in archive.getmembers():
+                if not member.isfile():
+                    continue
+                name = Path(member.name).name
+                if name == "default.tif":
+                    image = archive.extractfile(member).read()
+                elif name == "userdata.json":
+                    metadata = json.load(archive.extractfile(member))
+        if image is None or metadata is None:
+            raise RuntimeError("Process API response missing TIFF or scene provenance")
+        ids = [x.get("landsatOliTirsProductId") for x in metadata.get("scenes", [])]
+        if not ids:
+            return None, len(response.content)
+        if set(ids) != {scene["id"]}:
+            raise RuntimeError("Process API returned a different scene")
+        with rasterio.io.MemoryFile(image) as mem, mem.open() as src:
+            expected = rasterio.windows.transform(window, transform)
+            if src.crs != crs or not src.transform.almost_equals(expected):
+                raise RuntimeError("Process API native pixel grid mismatch")
+            return src.read(), len(response.content)
+
+
+def inverse_dn(physical, band, mtl):
+    v = lambda key: float(mtl[f"{key}_BAND_{band}"])
+    if band < 10:
+        return (physical * math.sin(math.radians(float(mtl["SUN_ELEVATION"]))) -
+                v("REFLECTANCE_ADD")) / v("REFLECTANCE_MULT")
+    radiance = v("K1_CONSTANT") / np.expm1(v("K2_CONSTANT") / physical)
+    return (radiance - v("RADIANCE_ADD")) / v("RADIANCE_MULT")
+
+
+def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, tile_size):
+    """Read source-grid tiles; invert before nearest-neighbor reprojection."""
+    result = np.zeros((11, height, width), dtype="uint16")
+    for group in ([1, 2, 3, 4, 5, 6, 7, 9, 10, 11], [8]):
+        asset = scene["assets"][f"B{group[0]}"]
+        crs = rasterio.crs.CRS.from_string(asset.get("proj:code") or scene["properties"]["proj:code"])
+        transform = Affine(*asset["proj:transform"][:6])
+        shape = asset["proj:shape"]
+        for b in group:
+            other = scene["assets"][f"B{b}"]
+            if other["proj:transform"] != asset["proj:transform"] or other["proj:shape"] != shape:
+                raise RuntimeError("Source bands in group use different pixel grids")
+        bbox = transform_bounds(dst_crs, crs, *rasterio.transform.array_bounds(
+            height, width, dst_transform), densify_pts=21)
+        w = from_bounds(*bbox, transform=transform)
+        x0, y0 = max(0, math.floor(w.col_off)), max(0, math.floor(w.row_off))
+        x1, y1 = min(shape[1], math.ceil(w.col_off + w.width)), min(shape[0], math.ceil(w.row_off + w.height))
+        for row in range(y0, y1, tile_size):
+            for col in range(x0, x1, tile_size):
+                tile = Window(col, row, min(tile_size, x1-col), min(tile_size, y1-row))
+                values, size = service.process(scene, group, crs, transform, tile)
+                print(f"  {scene['id']} bands={group} tile={col},{row} received={size}", flush=True)
+                if values is None:
+                    continue
+                mask = values[-1] > 0
+                for index, b in enumerate(group):
+                    valid = mask & np.isfinite(values[index])
+                    if b >= 10:
+                        valid &= values[index] > 0
+                    dn = np.zeros(values[index].shape, dtype="uint16")
+                    recovered = inverse_dn(values[index][valid].astype("float64"), b, mtl)
+                    rounded = np.rint(recovered)
+                    if not np.isfinite(rounded).all() or np.any((rounded < 1) | (rounded > 65535)):
+                        raise RuntimeError(f"Invalid recovered DN for {scene['id']} B{b}")
+                    dn[valid] = rounded.astype("uint16")
+                    dest = np.zeros((height, width), dtype="uint16")
+                    reproject(dn, dest, src_transform=rasterio.windows.transform(tile, transform),
+                              src_crs=crs, dst_transform=dst_transform, dst_crs=dst_crs,
+                              src_nodata=0, dst_nodata=0, resampling=Resampling.nearest)
+                    # Tiles do not overlap in the source grid.
+                    good = dest > 0
+                    result[b-1][good] = dest[good]
+    return result
+
+
+def write_tif(path, array, crs, transform):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".part.tif")
+    with rasterio.open(tmp, "w", driver="GTiff", height=array.shape[1], width=array.shape[2],
+                       count=array.shape[0], dtype=array.dtype, crs=crs, transform=transform,
+                       compress="lzw", tiled=True, BIGTIFF="IF_SAFER", nodata=0) as dst:
+        dst.write(array)
+    tmp.replace(path)
+
+
+def first_valid_mosaic(mosaic, array):
+    """Use a single source scene for all bands at a pixel; preserve earlier scenes."""
+    if mosaic.shape != array.shape or mosaic.shape[0] != 11:
+        raise ValueError("Expected matching eleven-band arrays")
+    valid = (array > 0).all(axis=0) & ~(mosaic > 0).all(axis=0)
+    mosaic[:, valid] = array[:, valid]
+    return int(valid.sum())
+
+
+def materialize_landsat(service, root, name, tile_size, max_scenes):
+    directory = root / "windows" / "default" / name
+    meta = json.loads((directory / "metadata.json").read_text())
+    items_path = directory / "items.json"
+    items = json.loads(items_path.read_text())
+    s2 = next(x for x in items if x["layer_name"] == "sentinel2_l2a")
+    periods = s2.get("group_time_ranges")
+    if not periods or any(p is None for p in periods):
+        raise RuntimeError("S2 items.json must contain explicit group_time_ranges")
+    projection = meta["projection"]
+    crs = rasterio.crs.CRS.from_string(projection["crs"])
+    x0, y0, x1, y1 = meta["bounds"]
+    height, width = y1-y0, x1-x0
+    transform = Affine(projection["x_resolution"], 0, x0*projection["x_resolution"],
+                       0, projection["y_resolution"], y0*projection["y_resolution"])
+    bbox = transform_bounds(crs, "EPSG:4326", *rasterio.transform.array_bounds(height, width, transform))
+    report = []
+    for index, period in enumerate(periods):
+        layer_dir = directory / "layers" / ("landsat" if index == 0 else f"landsat.{index}")
+        checkpoint = layer_dir / "provenance.json"
+        if (layer_dir / "completed").exists():
+            saved = json.loads(checkpoint.read_text())
+            if saved.get("protocol") != PROTOCOL or saved["period"] != period:
+                raise RuntimeError("Landsat output protocol/time mismatch; use a new dataset")
+            report.append(saved)
+            continue
+        mosaic = np.zeros((11, height, width), dtype="uint16")
+        scenes = service.scenes(bbox, period)
+        used = []
+        for scene in scenes[:max_scenes]:
+            mtl, path = service.metadata(scene["id"])
+            array = scene_on_grid(service, scene, mtl, crs, transform, height, width, tile_size)
+            added = first_valid_mosaic(mosaic, array)
+            if added:
+                used.append({"id": scene["id"], "mtl_sha256": sha(path), "pixels": added})
+            if (mosaic > 0).all(axis=0).all():
+                break
+        coverage = float((mosaic > 0).all(axis=0).mean())
+        if coverage == 0:
+            raise RuntimeError(f"No valid Landsat data for {name} period {period}; input retained")
+        # Partial coverage is recorded; never claim an all-valid period.
+        p = {"protocol": PROTOCOL, "period": period, "scenes": used,
+             "valid_fraction": coverage, "candidate_count": len(scenes),
+             "max_scenes": max_scenes, "resampling": "nearest", "all_bands_grid_m": 10}
+        raster_dir = layer_dir / BAND_DIR
+        write_tif(raster_dir / "geotiff.tif", mosaic, crs, transform)
+        atomic_json(raster_dir / "metadata.json", {
+            "num_channels": 11, "num_timesteps": 1, "timestamps": [period]})
+        atomic_json(checkpoint, p)
+        (layer_dir / "completed").touch()
+        report.append(p)
+    # This descriptor supports later raster loading; provenance is retained separately.
+    items = [x for x in items if x["layer_name"] != "landsat"]
+    groups = [[{"name": s["id"]} for s in p["scenes"]] for p in report]
+    items.append({"layer_name": "landsat", "serialized_item_groups": groups,
+                  "group_time_ranges": periods, "materialized": True})
+    atomic_json(items_path, items)
+    atomic_json(directory / "landsat_provenance.json", report)
+
+
+def run(command):
+    subprocess.run(command, check=True)
+
+
+def upload_verified(root, name, prefix):
+    directory = root / "windows" / "default" / name
+    files = sorted(p for p in directory.rglob("*") if p.is_file()
+                   and p != directory / "upload_manifest.json")
+    if any(p.is_symlink() for p in directory.rglob("*")):
+        raise RuntimeError("Refusing cleanup of a window containing symlinks")
+    records = [{"path": str(p.relative_to(directory)), "sha256": sha(p),
+                "bytes": p.stat().st_size} for p in files]
+    manifest = directory / "upload_manifest.json"
+    atomic_json(manifest, records)
+    files.append(manifest)
+    remote = prefix.rstrip("/") + f"/windows/default/{name}/"
+    run(["ossutil", "sync", str(directory) + "/", remote])
+    # Download and hash ONE file at a time: avoid a full second window on disk.
+    with tempfile.TemporaryDirectory(dir=root / "staging") as td:
+        for path in files:
+            restored = Path(td) / "verify.bin"
+            run(["ossutil", "cp", remote + str(path.relative_to(directory)), str(restored), "-f"])
+            if sha(restored) != sha(path):
+                raise RuntimeError(f"OSS checksum mismatch: {path.name}; local files retained")
+            restored.unlink()
+    return remote
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--oss-prefix", help="New isolated oss:// prefix; omit for local validation")
+    parser.add_argument("--window", help="One window; otherwise read window_names.txt")
+    parser.add_argument("--s1s2", action="store_true", help="Run existing rslearn prepare/materialize first")
+    parser.add_argument("--cleanup", action="store_true", help="Remove local layers only after verified upload")
+    parser.add_argument("--tile-size", type=int, default=512)
+    parser.add_argument("--max-scenes", type=int, default=20)
+    args = parser.parse_args()
+    if args.cleanup and not args.oss_prefix:
+        parser.error("--cleanup requires --oss-prefix")
+    if args.tile_size < 16 or args.tile_size > 2500:
+        parser.error("tile-size must be between 16 and 2500")
+    root = args.root.resolve()
+    if root.is_relative_to(Path("/mnt")):
+        raise RuntimeError("Use a local dataset root, not an OSS mount")
+    for sub in ("staging", "done_all", "cache/landsat_cdse"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    config = json.loads((root / "config.json").read_text())
+    wanted = {"type": "raster", "band_sets": [{"bands": BANDS, "dtype": "uint16", "nodata_value": 0}]}
+    old = config["layers"].get("landsat")
+    if old and old != wanted:
+        raise RuntimeError("Existing landsat config differs. Use an isolated dataset and remove its old landsat layer config first.")
+    config["layers"]["landsat"] = wanted
+    atomic_json(root / "config.json", config)
+    names = [args.window] if args.window else (root / "window_names.txt").read_text().splitlines()
+    service = Services(root / "cache/landsat_cdse")
+    with FileLock(str(root / "batch_all.lock"), timeout=0):
+        for name in names:
+            if not name:
+                continue
+            if not re.fullmatch(r"(?:hru|basin)_[0-9]+", name):
+                raise RuntimeError("Unexpected window name")
+            directory = root / "windows/default" / name
+            if directory.is_symlink() or any(p.is_symlink() for p in directory.rglob("*")):
+                raise RuntimeError("Input contains symlinks; use independent local metadata and files")
+            done = root / "done_all" / (name + ".json")
+            if done.exists():
+                record = json.loads(done.read_text())
+                if record["oss_prefix"] != args.oss_prefix:
+                    raise RuntimeError("Completed marker belongs to a different OSS destination")
+                if args.s1s2 and not record.get("s1s2"):
+                    raise RuntimeError("Existing marker covers Landsat only; use a separate combined output dataset")
+                if args.cleanup and (directory / "layers").exists():
+                    shutil.rmtree(directory / "layers")
+                print("Already verified:", name, flush=True)
+                continue
+            print("Processing:", name, flush=True)
+            if args.s1s2:
+                for stage in ("prepare", "materialize"):
+                    run(["rslearn", "dataset", stage, "--root", str(root), "--window", name,
+                         "--group", "default", "--enabled-layers", "sentinel1,sentinel2_l2a",
+                         "--workers", "0", "--no-ignore-errors", "--retry-max-attempts", "5",
+                         "--retry-backoff-seconds", "5"])
+                for layer in ("sentinel1", "sentinel2_l2a"):
+                    if not (directory / "layers" / layer / "completed").exists():
+                        raise RuntimeError(f"S1/S2 stage incomplete: {layer}")
+            materialize_landsat(service, root, name, args.tile_size, args.max_scenes)
+            if args.oss_prefix:
+                remote = upload_verified(root, name, args.oss_prefix)
+                atomic_json(done, {"protocol": PROTOCOL, "oss_prefix": args.oss_prefix,
+                                   "remote": remote, "s1s2": args.s1s2})
+                if args.cleanup:
+                    shutil.rmtree(directory / "layers")
+            print("Completed:", name, flush=True)
+
+
+if __name__ == "__main__":
+    main()
