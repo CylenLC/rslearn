@@ -61,8 +61,8 @@ export PYTHON_BIN=/home/qupengfei/code/rslearn/.venv/bin/python
 bash scripts/run_windows.sh --window hru_6614800
 ```
 
-This first command retains local TIFFs. After checking OSS and provenance, run the
-same command with `--cleanup`. The verified completion record allows cleanup
+This first command retains local TIFFs. After checking the upload and provenance, run the
+same command with `--cleanup`. The successful upload record allows cleanup
 without redoing the download. For all windows:
 
 ```bash
@@ -73,14 +73,15 @@ nohup bash scripts/run_windows.sh --cleanup \
 
 Completion records use `done_all/*.json`, not the previous `done/*.done`; previous
 S1/S2-only completion is never mistaken for complete three-sensor output.
-Planetary Computer Sentinel-1 resumes each prepared period independently. A
+Planetary Computer Sentinel-1 and Sentinel-2 resume each prepared period
+independently and read large COG windows with up to 32 workers per asset. A
 period is skipped only if its `completed` marker exists. TIFFs left by an older
 interrupted run without a marker are rebuilt. Retry logs identify the period
 and include sanitized GDAL diagnostics and exception details. Keep the prepared
 `items.json` and window configuration fixed when resuming.
-The upload restores one file at a time and checks SHA-256; this intentionally adds
-one full read of the uploaded output. Use a local root, never an OSS mount or links
-to remote layers: cleanup would otherwise be unsafe. The script refuses symlinks.
+The script records completion after `ossutil sync` succeeds, without downloading
+objects for SHA-256 verification. The manifest lists relative paths and sizes.
+Use a local dataset root. The script refuses symlinks to prevent unsafe cleanup.
 Copy the updated local `config.json` alongside your future inference dataset; it
 is not automatically uploaded.
 
@@ -91,6 +92,9 @@ is not automatically uploaded.
 - Require an exact full product ID in Process API `preProcessScenes` and verify
   the returned scene metadata. Never invert a multi-scene physical-value mosaic.
 - Read native 30 m pixels (B8: 15 m), in at most 512x512 source tiles per request.
+  The batch defaults to four concurrent CDSE tile requests per scene and band
+  group. Use `--landsat-workers 1` for serial requests or lower concurrency if
+  the service throttles sustained traffic.
   Float32 reflectance/temperature is inverted using each scene's MTL, rounded to
   uint16 DN and only then reprojected with nearest neighbor to the S1/S2 window.
 - Composite the first scene valid in all 11 bands at a location. Scene selection

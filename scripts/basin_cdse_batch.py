@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sequential S1/S2 + CDSE Landsat L1 basin materialization and verified OSS copy.
+"""Sequential S1/S2 + CDSE Landsat L1 basin materialization and OSS upload.
 
 Requires the rslearn environment plus requests, rasterio, numpy and filelock.
 Secrets are read only from environment variables. See basin_cdse_batch.md.
@@ -16,8 +16,10 @@ import re
 import shutil
 import subprocess
 import tarfile
-import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
+from threading import Lock
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -79,6 +81,7 @@ class Services:
         self.m2m_auth = None
         self.oauth = None
         self.oauth_until = 0
+        self.oauth_lock = Lock()
 
     def api(self, endpoint, payload, reauthenticated=False):
         if self.m2m_auth is None:
@@ -163,16 +166,17 @@ class Services:
         return values
 
     def bearer(self):
-        if time.time() >= self.oauth_until:
-            j = http("POST", "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/"
-                     "protocol/openid-connect/token", data={
-                         "grant_type": "client_credentials",
-                         "client_id": os.environ["SH_CLIENT_ID"],
-                         "client_secret": os.environ["SH_CLIENT_SECRET"],
-                     }).json()
-            self.oauth = j["access_token"]
-            self.oauth_until = time.time() + int(j.get("expires_in", 300)) - 30
-        return self.oauth
+        with self.oauth_lock:
+            if time.time() >= self.oauth_until:
+                j = http("POST", "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/"
+                         "protocol/openid-connect/token", data={
+                             "grant_type": "client_credentials",
+                             "client_id": os.environ["SH_CLIENT_ID"],
+                             "client_secret": os.environ["SH_CLIENT_SECRET"],
+                         }).json()
+                self.oauth = j["access_token"]
+                self.oauth_until = time.time() + int(j.get("expires_in", 300)) - 30
+            return self.oauth
 
     def scenes(self, bbox, period):
         # Cache metadata by exact search extent/time, not signed response URLs.
@@ -272,7 +276,7 @@ def inverse_dn(physical, band, mtl):
     return (radiance - v("RADIANCE_ADD")) / v("RADIANCE_MULT")
 
 
-def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, tile_size):
+def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, tile_size, workers=1):
     """Read source-grid tiles; invert before nearest-neighbor reprojection."""
     result = np.zeros((11, height, width), dtype="uint16")
     for group in ([1, 2, 3, 4, 5, 6, 7, 9, 10, 11], [8]):
@@ -289,31 +293,42 @@ def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, ti
         w = from_bounds(*bbox, transform=transform)
         x0, y0 = max(0, math.floor(w.col_off)), max(0, math.floor(w.row_off))
         x1, y1 = min(shape[1], math.ceil(w.col_off + w.width)), min(shape[0], math.ceil(w.row_off + w.height))
-        for row in range(y0, y1, tile_size):
-            for col in range(x0, x1, tile_size):
-                tile = Window(col, row, min(tile_size, x1-col), min(tile_size, y1-row))
-                values, size = service.process(scene, group, crs, transform, tile)
-                print(f"  {scene['id']} bands={group} tile={col},{row} received={size}", flush=True)
-                if values is None:
-                    continue
-                mask = values[-1] > 0
-                for index, b in enumerate(group):
-                    valid = mask & np.isfinite(values[index])
-                    if b >= 10:
-                        valid &= values[index] > 0
-                    dn = np.zeros(values[index].shape, dtype="uint16")
-                    recovered = inverse_dn(values[index][valid].astype("float64"), b, mtl)
-                    rounded = np.rint(recovered)
-                    if not np.isfinite(rounded).all() or np.any((rounded < 1) | (rounded > 65535)):
-                        raise RuntimeError(f"Invalid recovered DN for {scene['id']} B{b}")
-                    dn[valid] = rounded.astype("uint16")
-                    dest = np.zeros((height, width), dtype="uint16")
-                    reproject(dn, dest, src_transform=rasterio.windows.transform(tile, transform),
-                              src_crs=crs, dst_transform=dst_transform, dst_crs=dst_crs,
-                              src_nodata=0, dst_nodata=0, resampling=Resampling.nearest)
-                    # Tiles do not overlap in the source grid.
-                    good = dest > 0
-                    result[b-1][good] = dest[good]
+        tiles = (
+            Window(col, row, min(tile_size, x1-col), min(tile_size, y1-row))
+            for row in range(y0, y1, tile_size)
+            for col in range(x0, x1, tile_size)
+        )
+
+        def fetch(tile):
+            return service.process(scene, group, crs, transform, tile)
+
+        # Keep at most one batch of responses in memory and apply them in source
+        # order. Only HTTP reads overlap; DN conversion and writes stay serial.
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            while batch := list(islice(tiles, workers)):
+                for tile, (values, size) in zip(batch, executor.map(fetch, batch), strict=True):
+                    col, row = int(tile.col_off), int(tile.row_off)
+                    print(f"  {scene['id']} bands={group} tile={col},{row} received={size}", flush=True)
+                    if values is None:
+                        continue
+                    mask = values[-1] > 0
+                    for index, b in enumerate(group):
+                        valid = mask & np.isfinite(values[index])
+                        if b >= 10:
+                            valid &= values[index] > 0
+                        dn = np.zeros(values[index].shape, dtype="uint16")
+                        recovered = inverse_dn(values[index][valid].astype("float64"), b, mtl)
+                        rounded = np.rint(recovered)
+                        if not np.isfinite(rounded).all() or np.any((rounded < 1) | (rounded > 65535)):
+                            raise RuntimeError(f"Invalid recovered DN for {scene['id']} B{b}")
+                        dn[valid] = rounded.astype("uint16")
+                        dest = np.zeros((height, width), dtype="uint16")
+                        reproject(dn, dest, src_transform=rasterio.windows.transform(tile, transform),
+                                  src_crs=crs, dst_transform=dst_transform, dst_crs=dst_crs,
+                                  src_nodata=0, dst_nodata=0, resampling=Resampling.nearest)
+                        # Tiles do not overlap in the source grid.
+                        good = dest > 0
+                        result[b-1][good] = dest[good]
     return result
 
 
@@ -336,7 +351,7 @@ def first_valid_mosaic(mosaic, array):
     return int(valid.sum())
 
 
-def materialize_landsat(service, root, name, tile_size, max_scenes):
+def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
     directory = root / "windows" / "default" / name
     meta = json.loads((directory / "metadata.json").read_text())
     items_path = directory / "items.json"
@@ -367,7 +382,7 @@ def materialize_landsat(service, root, name, tile_size, max_scenes):
         used = []
         for scene in scenes[:max_scenes]:
             mtl, path = service.metadata(scene["id"])
-            array = scene_on_grid(service, scene, mtl, crs, transform, height, width, tile_size)
+            array = scene_on_grid(service, scene, mtl, crs, transform, height, width, tile_size, workers)
             added = first_valid_mosaic(mosaic, array)
             if added:
                 used.append({"id": scene["id"], "mtl_sha256": sha(path), "pixels": added})
@@ -400,27 +415,17 @@ def run(command):
     subprocess.run(command, check=True)
 
 
-def upload_verified(root, name, prefix):
+def upload_window(root, name, prefix):
     directory = root / "windows" / "default" / name
     files = sorted(p for p in directory.rglob("*") if p.is_file()
                    and p != directory / "upload_manifest.json")
     if any(p.is_symlink() for p in directory.rglob("*")):
         raise RuntimeError("Refusing cleanup of a window containing symlinks")
-    records = [{"path": str(p.relative_to(directory)), "sha256": sha(p),
-                "bytes": p.stat().st_size} for p in files]
+    records = [{"path": str(p.relative_to(directory)), "bytes": p.stat().st_size} for p in files]
     manifest = directory / "upload_manifest.json"
     atomic_json(manifest, records)
-    files.append(manifest)
     remote = prefix.rstrip("/") + f"/windows/default/{name}/"
     run(["ossutil", "sync", str(directory) + "/", remote])
-    # Download and hash ONE file at a time: avoid a full second window on disk.
-    with tempfile.TemporaryDirectory(dir=root / "staging") as td:
-        for path in files:
-            restored = Path(td) / "verify.bin"
-            run(["ossutil", "cp", remote + str(path.relative_to(directory)), str(restored), "-f"])
-            if sha(restored) != sha(path):
-                raise RuntimeError(f"OSS checksum mismatch: {path.name}; local files retained")
-            restored.unlink()
     return remote
 
 
@@ -430,10 +435,13 @@ def main():
     parser.add_argument("--oss-prefix", help="New isolated oss:// prefix; omit for local validation")
     parser.add_argument("--window", help="One window; otherwise read window_names.txt")
     parser.add_argument("--s1s2", action="store_true", help="Run existing rslearn prepare/materialize first")
-    parser.add_argument("--cleanup", action="store_true", help="Remove local layers only after verified upload")
+    parser.add_argument("--cleanup", action="store_true", help="Remove local layers only after successful upload")
     parser.add_argument("--tile-size", type=int, default=512)
     parser.add_argument("--max-scenes", type=int, default=20)
+    parser.add_argument("--landsat-workers", type=int, default=4, help="Concurrent CDSE tile requests")
     args = parser.parse_args()
+    if args.landsat_workers < 1:
+        parser.error("--landsat-workers must be positive")
     if args.cleanup and not args.oss_prefix:
         parser.error("--cleanup requires --oss-prefix")
     if args.tile_size < 16 or args.tile_size > 2500:
@@ -441,7 +449,7 @@ def main():
     root = args.root.resolve()
     if root.is_relative_to(Path("/mnt")):
         raise RuntimeError("Use a local dataset root, not an OSS mount")
-    for sub in ("staging", "done_all", "cache/landsat_cdse"):
+    for sub in ("done_all", "cache/landsat_cdse"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     config = json.loads((root / "config.json").read_text())
     wanted = {"type": "raster", "band_sets": [{"bands": BANDS, "dtype": "uint16", "nodata_value": 0}]}
@@ -470,7 +478,7 @@ def main():
                     raise RuntimeError("Existing marker covers Landsat only; use a separate combined output dataset")
                 if args.cleanup and (directory / "layers").exists():
                     shutil.rmtree(directory / "layers")
-                print("Already verified:", name, flush=True)
+                print("Already uploaded:", name, flush=True)
                 continue
             print("Processing:", name, flush=True)
             if args.s1s2:
@@ -491,11 +499,12 @@ def main():
                         folder = layer if index == 0 else f"{layer}.{index}"
                         if not (directory / "layers" / folder / "completed").exists():
                             raise RuntimeError(f"S1/S2 stage incomplete: {folder}")
-            materialize_landsat(service, root, name, args.tile_size, args.max_scenes)
+            materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
             if args.oss_prefix:
-                remote = upload_verified(root, name, args.oss_prefix)
+                remote = upload_window(root, name, args.oss_prefix)
                 atomic_json(done, {"protocol": PROTOCOL, "oss_prefix": args.oss_prefix,
-                                   "remote": remote, "s1s2": args.s1s2})
+                                   "remote": remote, "s1s2": args.s1s2,
+                                   "upload_check": "ossutil_sync_exit_status"})
                 if args.cleanup:
                     shutil.rmtree(directory / "layers")
             print("Completed:", name, flush=True)

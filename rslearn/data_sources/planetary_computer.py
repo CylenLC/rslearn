@@ -318,7 +318,185 @@ class PlanetaryComputer(DirectMaterializeDataSource[SourceItem], StacDataSource)
                 )
 
 
-class Sentinel2(PlanetaryComputer):
+class _ChunkedPlanetaryComputer(PlanetaryComputer):
+    """Read COG assets in parallel on one destination grid with SAS renewal."""
+
+    materialize_by_group = True
+    SAS_REFRESH_MARGIN = timedelta(minutes=10)
+    READ_BLOCK_SIZE = 1024
+    READ_WORKERS = 32
+
+    @override
+    def get_asset_url(self, item: SourceItem, asset_key: str) -> str:
+        """Sign the asset and refresh the SDK cache when expiry is near."""
+        url = super().get_asset_url(item, asset_key)
+        remaining = _sas_time_remaining(url)
+        if remaining is None or remaining >= self.SAS_REFRESH_MARGIN:
+            return url
+
+        parsed = urlparse(url)
+        if not (parsed.hostname or "").endswith(".blob.core.windows.net"):
+            return url
+        account, container = sas.parse_blob_url(parsed)
+        # SDK signing refreshes its cache only in the last minute and returns
+        # pre-signed URLs unchanged. Clear only this container and sign its asset.
+        sas.TOKEN_CACHE.pop(f"{sas.Settings.get().sas_url}/{account}/{container}", None)
+        unsigned = parsed._replace(query="", fragment="").geturl()
+        url = planetary_computer.sign(unsigned)
+        remaining = _sas_time_remaining(url)
+        if remaining is None or remaining <= timedelta(0):
+            raise RuntimeError("Planetary Computer did not return a valid SAS")
+        return url
+
+    @override
+    def _read_asset(
+        self,
+        item: SourceItem,
+        asset_key: str,
+        projection: Projection,
+        bounds: PixelBounds,
+        resampling: Resampling,
+    ) -> tuple[npt.NDArray[Any], float | None]:
+        width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+        block_size = self.READ_BLOCK_SIZE
+        if width <= block_size and height <= block_size:
+            return super()._read_asset(item, asset_key, projection, bounds, resampling)
+
+        # Keep one destination grid for the entire asset. Reopen the source and
+        # VRT only when the signature changes, preserving GDAL's read cache.
+        transform = affine.Affine(
+            projection.x_resolution,
+            0,
+            bounds[0] * projection.x_resolution,
+            0,
+            projection.y_resolution,
+            bounds[1] * projection.y_resolution,
+        )
+        blocks = [
+            RasterioWindow(
+                x, y, min(block_size, width - x), min(block_size, height - y)
+            )
+            for y in range(0, height, block_size)
+            for x in range(0, width, block_size)
+        ]
+        workers = min(self.READ_WORKERS, len(blocks))
+        url_lock = Lock()
+        output_lock = Lock()
+        signed_url: str | None = None
+        refresh_after = 0.0
+        result: npt.NDArray[Any] | None = None
+        nodata: float | None = None
+
+        def current_url() -> str:
+            nonlocal signed_url, refresh_after
+            with url_lock:
+                remaining = _sas_time_remaining(signed_url) if signed_url else None
+                if signed_url is None or (
+                    remaining is not None
+                    and remaining < self.SAS_REFRESH_MARGIN
+                    and (remaining <= timedelta(0) or monotonic() >= refresh_after)
+                ):
+                    signed_url = self.get_asset_url(item, asset_key)
+                    # The service may return the same still-valid signature.
+                    refresh_after = monotonic() + 30
+                return signed_url
+
+        def read_blocks(assigned: list[RasterioWindow]) -> None:
+            nonlocal result, nodata
+            with ExitStack() as stack, capture_rasterio_errors() as diagnostics:
+                opened_url = None
+                vrt: WarpedVRT
+                src_nodata = None
+
+                def read_block(url: str, block: RasterioWindow) -> npt.NDArray[Any]:
+                    nonlocal opened_url, vrt, src_nodata
+                    if url != opened_url:
+                        stack.close()
+                        src = stack.enter_context(rasterio.open(url, sharing=False))
+                        vrt = stack.enter_context(
+                            WarpedVRT(
+                                src,
+                                crs=projection.crs,
+                                transform=transform,
+                                width=width,
+                                height=height,
+                                resampling=resampling,
+                            )
+                        )
+                        src_nodata = src.nodata
+                        opened_url = url
+                    return vrt.read(window=block)
+
+                for block in assigned:
+                    x, y = int(block.col_off), int(block.row_off)
+                    diagnostics.clear()
+                    try:
+                        url = current_url()
+                        try:
+                            pixels = read_block(url, block)
+                        except RasterioError:
+                            remaining = _sas_time_remaining(url)
+                            if (
+                                remaining is None
+                                or remaining >= self.SAS_REFRESH_MARGIN
+                            ):
+                                raise
+                            renewed_url = current_url()
+                            if renewed_url == url:
+                                raise
+                            logger.info(
+                                "Retrying %s %s %s block (%d, %d) with a refreshed SAS",
+                                self.COLLECTION_NAME,
+                                item.name,
+                                asset_key,
+                                x,
+                                y,
+                            )
+                            pixels = read_block(renewed_url, block)
+                    except Exception as exc:
+                        details = " | ".join(
+                            [*describe_remote_error(exc), *diagnostics]
+                        )
+                        raise RuntimeError(
+                            f"{self.COLLECTION_NAME} {item.name} {asset_key} block ({x}, {y}): {details}"
+                        ) from None
+                    with output_lock:
+                        if result is None:
+                            result = np.empty(
+                                (pixels.shape[0], height, width), dtype=pixels.dtype
+                            )
+                            nodata = src_nodata
+                        output = result
+                    output[:, y : y + pixels.shape[1], x : x + pixels.shape[2]] = pixels
+
+        if workers == 1:
+            read_blocks(blocks)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                jobs = [
+                    executor.submit(
+                        read_blocks,
+                        blocks[
+                            i * len(blocks) // workers : (i + 1)
+                            * len(blocks)
+                            // workers
+                        ],
+                    )
+                    for i in range(workers)
+                ]
+                try:
+                    for job in jobs:
+                        job.result()
+                except Exception:
+                    for job in jobs:
+                        job.cancel()
+                    raise
+
+        assert result is not None
+        return result, nodata
+
+
+class Sentinel2(_ChunkedPlanetaryComputer):
     """A data source for Sentinel-2 L2A data on Microsoft Planetary Computer.
 
     See https://planetarycomputer.microsoft.com/dataset/sentinel-2-l2a.
@@ -790,7 +968,7 @@ class LandsatC2L2(PlanetaryComputer):
         )
 
 
-class Sentinel1(PlanetaryComputer):
+class Sentinel1(_ChunkedPlanetaryComputer):
     """A data source for Sentinel-1 data on Microsoft Planetary Computer.
 
     This uses the radiometrically corrected data.
@@ -799,10 +977,6 @@ class Sentinel1(PlanetaryComputer):
     """
 
     COLLECTION_NAME = "sentinel-1-rtc"
-    materialize_by_group = True
-    SAS_REFRESH_MARGIN = timedelta(minutes=10)
-    READ_BLOCK_SIZE = 1024
-    READ_WORKERS = 32
 
     def __init__(
         self,
@@ -841,174 +1015,6 @@ class Sentinel1(PlanetaryComputer):
             context=context,
             **kwargs,
         )
-
-    @override
-    def get_asset_url(self, item: SourceItem, asset_key: str) -> str:
-        """Sign the asset and refresh the SDK cache when expiry is near."""
-        url = super().get_asset_url(item, asset_key)
-        remaining = _sas_time_remaining(url)
-        if remaining is None or remaining >= self.SAS_REFRESH_MARGIN:
-            return url
-
-        parsed = urlparse(url)
-        if not (parsed.hostname or "").endswith(".blob.core.windows.net"):
-            return url
-        account, container = sas.parse_blob_url(parsed)
-        # SDK signing refreshes its cache only in the last minute and returns
-        # pre-signed URLs unchanged. Clear only this container and sign its asset.
-        sas.TOKEN_CACHE.pop(f"{sas.Settings.get().sas_url}/{account}/{container}", None)
-        unsigned = parsed._replace(query="", fragment="").geturl()
-        url = planetary_computer.sign(unsigned)
-        remaining = _sas_time_remaining(url)
-        if remaining is None or remaining <= timedelta(0):
-            raise RuntimeError("Planetary Computer did not return a valid SAS")
-        return url
-
-    @override
-    def _read_asset(
-        self,
-        item: SourceItem,
-        asset_key: str,
-        projection: Projection,
-        bounds: PixelBounds,
-        resampling: Resampling,
-    ) -> tuple[npt.NDArray[Any], float | None]:
-        width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
-        block_size = self.READ_BLOCK_SIZE
-        if width <= block_size and height <= block_size:
-            return super()._read_asset(item, asset_key, projection, bounds, resampling)
-
-        # Keep one destination grid for the entire asset. Reopen the source and
-        # VRT only when the signature changes, preserving GDAL's read cache.
-        transform = affine.Affine(
-            projection.x_resolution,
-            0,
-            bounds[0] * projection.x_resolution,
-            0,
-            projection.y_resolution,
-            bounds[1] * projection.y_resolution,
-        )
-        blocks = [
-            RasterioWindow(
-                x, y, min(block_size, width - x), min(block_size, height - y)
-            )
-            for y in range(0, height, block_size)
-            for x in range(0, width, block_size)
-        ]
-        workers = min(self.READ_WORKERS, len(blocks))
-        url_lock = Lock()
-        output_lock = Lock()
-        signed_url: str | None = None
-        refresh_after = 0.0
-        result: npt.NDArray[Any] | None = None
-        nodata: float | None = None
-
-        def current_url() -> str:
-            nonlocal signed_url, refresh_after
-            with url_lock:
-                remaining = _sas_time_remaining(signed_url) if signed_url else None
-                if signed_url is None or (
-                    remaining is not None
-                    and remaining < self.SAS_REFRESH_MARGIN
-                    and (remaining <= timedelta(0) or monotonic() >= refresh_after)
-                ):
-                    signed_url = self.get_asset_url(item, asset_key)
-                    # The service may return the same still-valid signature.
-                    refresh_after = monotonic() + 30
-                return signed_url
-
-        def read_blocks(assigned: list[RasterioWindow]) -> None:
-            nonlocal result, nodata
-            with ExitStack() as stack, capture_rasterio_errors() as diagnostics:
-                opened_url = None
-                vrt: WarpedVRT
-                src_nodata = None
-
-                def read_block(url: str, block: RasterioWindow) -> npt.NDArray[Any]:
-                    nonlocal opened_url, vrt, src_nodata
-                    if url != opened_url:
-                        stack.close()
-                        src = stack.enter_context(rasterio.open(url, sharing=False))
-                        vrt = stack.enter_context(
-                            WarpedVRT(
-                                src,
-                                crs=projection.crs,
-                                transform=transform,
-                                width=width,
-                                height=height,
-                                resampling=resampling,
-                            )
-                        )
-                        src_nodata = src.nodata
-                        opened_url = url
-                    return vrt.read(window=block)
-
-                for block in assigned:
-                    x, y = int(block.col_off), int(block.row_off)
-                    diagnostics.clear()
-                    try:
-                        url = current_url()
-                        try:
-                            pixels = read_block(url, block)
-                        except RasterioError:
-                            remaining = _sas_time_remaining(url)
-                            if (
-                                remaining is None
-                                or remaining >= self.SAS_REFRESH_MARGIN
-                            ):
-                                raise
-                            renewed_url = current_url()
-                            if renewed_url == url:
-                                raise
-                            logger.info(
-                                "Retrying Sentinel-1 %s %s block (%d, %d) with a refreshed SAS",
-                                item.name,
-                                asset_key,
-                                x,
-                                y,
-                            )
-                            pixels = read_block(renewed_url, block)
-                    except Exception as exc:
-                        details = " | ".join(
-                            [*describe_remote_error(exc), *diagnostics]
-                        )
-                        raise RuntimeError(
-                            f"Sentinel-1 {item.name} {asset_key} block ({x}, {y}): {details}"
-                        ) from None
-                    with output_lock:
-                        if result is None:
-                            result = np.empty(
-                                (pixels.shape[0], height, width), dtype=pixels.dtype
-                            )
-                            nodata = src_nodata
-                        output = result
-                    output[:, y : y + pixels.shape[1], x : x + pixels.shape[2]] = pixels
-
-        if workers == 1:
-            read_blocks(blocks)
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                jobs = [
-                    executor.submit(
-                        read_blocks,
-                        blocks[
-                            i * len(blocks) // workers : (i + 1)
-                            * len(blocks)
-                            // workers
-                        ],
-                    )
-                    for i in range(workers)
-                ]
-                try:
-                    for job in jobs:
-                        job.result()
-                except Exception:
-                    for job in jobs:
-                        job.cancel()
-                    raise
-
-        assert result is not None
-        return result, nodata
 
 
 class Naip(PlanetaryComputer):

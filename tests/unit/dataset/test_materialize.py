@@ -13,7 +13,7 @@ from upath import UPath
 
 from rslearn.config import DatasetConfig, LayerConfig
 from rslearn.const import WGS84_PROJECTION
-from rslearn.data_sources.data_source import Item, ItemType
+from rslearn.data_sources.data_source import DataSourceContext, Item, ItemType
 from rslearn.data_sources.stac import SourceItem
 from rslearn.dataset import Dataset, Window, WindowLayerData
 from rslearn.dataset.compositing import BandSetCompositeRequest, Compositor
@@ -446,15 +446,19 @@ def test_raster_materializer_with_per_layer_storage(
         assert arr.array.shape == (1, 1, 4, 4)
 
 
-def test_sentinel1_retries_and_resumes_by_group(
+@pytest.mark.parametrize("sensor", ["Sentinel1", "Sentinel2"])
+def test_sentinel_retries_and_resumes_by_group(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    sensor: str,
 ) -> None:
     pytest.importorskip("planetary_computer")
-    from rslearn.data_sources.planetary_computer import Sentinel1
+    from rslearn.data_sources import planetary_computer
 
-    layer_name = "sentinel1"
+    band = "vv" if sensor == "Sentinel1" else "B02"
+
+    layer_name = sensor.lower()
     dataset = Dataset(
         UPath(tmp_path),
         dataset_config=DatasetConfig.model_validate(
@@ -463,10 +467,10 @@ def test_sentinel1_retries_and_resumes_by_group(
                     layer_name: {
                         "type": "raster",
                         "band_sets": [
-                            {"bands": ["vv"], "dtype": "float32", "nodata_value": 0}
+                            {"bands": [band], "dtype": "float32", "nodata_value": 0}
                         ],
                         "data_source": {
-                            "class_path": "rslearn.data_sources.planetary_computer.Sentinel1",
+                            "class_path": f"rslearn.data_sources.planetary_computer.{sensor}",
                             "ingest": False,
                         },
                     }
@@ -495,7 +499,7 @@ def test_sentinel1_retries_and_resumes_by_group(
             geometry=STGeometry(
                 WGS84_PROJECTION, Polygon.from_bounds(0, 0, 4, 4), period
             ),
-            asset_urls={"vv": f"https://example.invalid/{i}.tif?sig=private-sas"},
+            asset_urls={band: f"https://example.invalid/{i}.tif?sig=private-sas"},
             properties={},
         )
         for i, period in enumerate(periods)
@@ -508,7 +512,9 @@ def test_sentinel1_retries_and_resumes_by_group(
         }
     )
 
-    source = Sentinel1(band_names=["vv"])
+    source = getattr(planetary_computer, sensor)(
+        context=DataSourceContext(layer_config=dataset.layers[layer_name])
+    )
     monkeypatch.setattr(
         source, "get_asset_url", lambda item, asset: item.asset_urls[asset]
     )
@@ -565,7 +571,7 @@ def test_sentinel1_retries_and_resumes_by_group(
     for idx, period in enumerate(periods):
         assert window.is_layer_completed(layer_name, idx)
         raster = window.data.read_raster(
-            layer_name, ["vv"], raster_format, group_idx=idx
+            layer_name, [band], raster_format, group_idx=idx
         )
         assert np.all(raster.array == idx + 1)
         assert raster.timestamps == [period]
