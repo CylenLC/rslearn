@@ -140,6 +140,8 @@ class RasterMaterializer(Materializer):
         layer_cfg: LayerConfig,
         item_groups: list[list[ItemType]],
         group_time_ranges: list[tuple[datetime, datetime] | None] | None = None,
+        *,
+        first_group_idx: int = 0,
     ) -> None:
         """Materialize portions of items corresponding to this window into the dataset.
 
@@ -150,6 +152,7 @@ class RasterMaterializer(Materializer):
             layer_cfg: the configuration of the layer to materialize
             item_groups: the items associated with this window and layer
             group_time_ranges: optional request time range for each item group
+            first_group_idx: output index of the first supplied group
         """
         if group_time_ranges is not None and len(group_time_ranges) != len(item_groups):
             raise ValueError(
@@ -188,9 +191,10 @@ class RasterMaterializer(Materializer):
             )
 
         with window.data.open_layer_writer(layer_name) as writer:
-            for group_id, group in enumerate(item_groups):
+            for offset, group in enumerate(item_groups):
+                group_id = first_group_idx + offset
                 request_time_range = (
-                    group_time_ranges[group_id]
+                    group_time_ranges[offset]
                     if group_time_ranges is not None
                     else default_request_time_range
                 )
@@ -234,7 +238,7 @@ class RasterMaterializer(Materializer):
                         group_idx=group_id,
                     )
 
-        for group_id in range(len(item_groups)):
+        for group_id in range(first_group_idx, first_group_idx + len(item_groups)):
             window.mark_layer_completed(layer_name, group_id)
 
 

@@ -11,6 +11,9 @@ from rslearn.config import (
     LayerType,
 )
 from rslearn.data_sources import DataSource, Item
+from rslearn.data_sources.direct_materialize_data_source import (
+    DirectMaterializeDataSource,
+)
 from rslearn.data_sources.utils import MatchedItemGroup
 from rslearn.dataset.handler_summaries import (
     LayerPrepareSummary,
@@ -19,13 +22,14 @@ from rslearn.dataset.handler_summaries import (
     MaterializeWindowLayerSummary,
     PrepareDatasetWindowsSummary,
 )
-from rslearn.log_utils import get_logger
+from rslearn.log_utils import capture_rasterio_errors, describe_remote_error, get_logger
 from rslearn.tile_stores import TileStore, get_tile_store_with_layer
 from rslearn.utils import STGeometry
 
 from .dataset import Dataset
 from .materialize import Materializer, RasterMaterializer, VectorMaterializer
 from .window import Window, WindowLayerData
+from .window_data_storage.per_item_group import PerItemGroupStorage
 
 logger = get_logger(__name__)
 
@@ -380,8 +384,14 @@ def materialize_window(
     Returns:
         a summary of the materialize operation, fit for telemetry purposes
     """
-    # Check if layer is materialized already.
-    if window.is_layer_completed(layer_name):
+    resume_by_group = (
+        isinstance(data_source, DirectMaterializeDataSource)
+        and data_source.materialize_by_group
+        and layer_cfg.data_source is not None
+        and not layer_cfg.data_source.ingest
+        and isinstance(window.data, PerItemGroupStorage)
+    )
+    if not resume_by_group and window.is_layer_completed(layer_name):
         return MaterializeWindowLayerSummary(
             skipped=True,
             materialize_attempts=0,
@@ -410,6 +420,18 @@ def materialize_window(
 
     if layer_cfg.data_source is None:
         raise ValueError("data_source is required")
+
+    if resume_by_group:
+        return _materialize_direct_groups(
+            window,
+            data_source,
+            layer_name,
+            layer_cfg,
+            item_groups,
+            layer_data.group_time_ranges,
+            retry_max_attempts,
+            retry_backoff,
+        )
 
     attempts_counter = AttemptsCounter()
     if layer_cfg.data_source.ingest:
@@ -472,6 +494,58 @@ def materialize_window(
     return MaterializeWindowLayerSummary(
         skipped=False,
         materialize_attempts=attempts_counter.value,
+    )
+
+
+def _materialize_direct_groups(
+    window: Window,
+    data_source: DirectMaterializeDataSource,
+    layer_name: str,
+    layer_cfg: LayerConfig,
+    item_groups: list[list[Item]],
+    group_time_ranges: list[tuple[datetime, datetime] | None] | None,
+    retry_max_attempts: int,
+    retry_backoff: timedelta,
+) -> MaterializeWindowLayerSummary:
+    """Materialize and checkpoint direct raster groups independently."""
+    attempts = AttemptsCounter()
+
+    def write_group(group_idx: int, label: str) -> None:
+        with capture_rasterio_errors() as diagnostics:
+            try:
+                data_source.materialize_group(
+                    window,
+                    item_groups[group_idx],
+                    layer_name,
+                    layer_cfg,
+                    group_idx,
+                    group_time_ranges,
+                )
+            except Exception as exc:
+                details = " | ".join([*describe_remote_error(exc), *diagnostics])
+                raise RuntimeError(f"{label}: {details}") from None
+
+    for group_idx in range(len(item_groups)):
+        label = f"{window.name} {layer_name} group {group_idx + 1}/{len(item_groups)}"
+        period = group_time_ranges[group_idx] if group_time_ranges is not None else None
+        if period is not None:
+            start, end = period
+            label += f" [{start.isoformat()}, {end.isoformat()})"
+
+        if window.is_layer_completed(layer_name, group_idx):
+            logger.info("Skipping completed %s", label)
+            continue
+        logger.info("Materializing %s", label)
+        retry(
+            fn=lambda: write_group(group_idx, label),
+            retry_max_attempts=retry_max_attempts,
+            retry_backoff=retry_backoff,
+            attempts_counter=attempts,
+        )
+        logger.info("Completed %s", label)
+
+    return MaterializeWindowLayerSummary(
+        skipped=attempts.value == 0, materialize_attempts=attempts.value
     )
 
 

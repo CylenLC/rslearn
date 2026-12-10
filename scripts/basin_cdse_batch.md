@@ -73,6 +73,11 @@ nohup bash scripts/run_windows.sh --cleanup \
 
 Completion records use `done_all/*.json`, not the previous `done/*.done`; previous
 S1/S2-only completion is never mistaken for complete three-sensor output.
+Planetary Computer Sentinel-1 resumes each prepared period independently. A
+period is skipped only if its `completed` marker exists. TIFFs left by an older
+interrupted run without a marker are rebuilt. Retry logs identify the period
+and include sanitized GDAL diagnostics and exception details. Keep the prepared
+`items.json` and window configuration fixed when resuming.
 The upload restores one file at a time and checks SHA-256; this intentionally adds
 one full read of the uploaded output. Use a local root, never an OSS mount or links
 to remote layers: cleanup would otherwise be unsafe. The script refuses symlinks.

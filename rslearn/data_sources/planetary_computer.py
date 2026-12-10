@@ -780,6 +780,7 @@ class Sentinel1(PlanetaryComputer):
     """
 
     COLLECTION_NAME = "sentinel-1-rtc"
+    materialize_by_group = True
 
     def __init__(
         self,

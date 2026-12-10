@@ -255,11 +255,9 @@ class Window:
     def mark_layer_completed(self, layer_name: str, group_idx: int = 0) -> None:
         """Mark the specified item group completed.
 
-        This must be done after the contents of the item group have been written. If a
-        layer has multiple item groups, the caller should wait until the contents of all
-        groups have been written before marking them completed; this is because, when
-        materializing a window, we skip materialization if the first item group
-        (group_idx=0) is marked completed.
+        Call only after the contents of the item group have been written. Materializers
+        that resume by group may mark groups independently. Layer-wide materializers
+        must finish all writes before marking groups completed.
 
         Args:
             layer_name: the layer name.

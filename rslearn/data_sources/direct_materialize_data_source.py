@@ -44,6 +44,8 @@ class DirectMaterializeDataSource(DataSource[ItemType], TileStore, Generic[ItemT
             for post-processing like Sentinel-2 harmonization.
     """
 
+    materialize_by_group = False
+
     def __init__(self, asset_bands: dict[str, list[str]]):
         """Initialize the DirectMaterializeDataSource.
 
@@ -284,6 +286,39 @@ class DirectMaterializeDataSource(DataSource[ItemType], TileStore, Generic[ItemT
             layer_cfg,
             item_groups,
             group_time_ranges=group_time_ranges,
+        )
+
+    def materialize_group(
+        self,
+        window: Window,
+        items: list[ItemType],
+        layer_name: str,
+        layer_cfg: LayerConfig,
+        group_idx: int,
+        group_time_ranges: list[tuple[datetime, datetime] | None] | None,
+    ) -> None:
+        """Write one independent item group at its original output index.
+
+        Args:
+            window: the window to materialize.
+            items: the items for this group.
+            layer_name: the destination layer.
+            layer_cfg: the layer config.
+            group_idx: index within the original item groups.
+            group_time_ranges: optional request time range list for the full layer.
+        """
+        RasterMaterializer().materialize(
+            TileStoreWithLayer(self, layer_name),
+            window,
+            layer_name,
+            layer_cfg,
+            [items],
+            group_time_ranges=(
+                [group_time_ranges[group_idx]]
+                if group_time_ranges is not None
+                else None
+            ),
+            first_group_idx=group_idx,
         )
 
     # --- TileStore methods that are not supported ---

@@ -479,9 +479,18 @@ def main():
                          "--group", "default", "--enabled-layers", "sentinel1,sentinel2_l2a",
                          "--workers", "0", "--no-ignore-errors", "--retry-max-attempts", "5",
                          "--retry-backoff-seconds", "5"])
+                layers = {
+                    layer["layer_name"]: layer["serialized_item_groups"]
+                    for layer in json.loads((directory / "items.json").read_text())
+                }
                 for layer in ("sentinel1", "sentinel2_l2a"):
-                    if not (directory / "layers" / layer / "completed").exists():
-                        raise RuntimeError(f"S1/S2 stage incomplete: {layer}")
+                    groups = layers.get(layer)
+                    if not groups:
+                        raise RuntimeError(f"S1/S2 stage has no item groups: {layer}")
+                    for index in range(len(groups)):
+                        folder = layer if index == 0 else f"{layer}.{index}"
+                        if not (directory / "layers" / folder / "completed").exists():
+                            raise RuntimeError(f"S1/S2 stage incomplete: {folder}")
             materialize_landsat(service, root, name, args.tile_size, args.max_scenes)
             if args.oss_prefix:
                 remote = upload_verified(root, name, args.oss_prefix)

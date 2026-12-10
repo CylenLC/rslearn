@@ -1,8 +1,9 @@
 """Tests for rslearn.dataset.tile_utils (read_raster_window_from_tiles)."""
 
+import logging
 import pathlib
 from collections.abc import Iterator, Sequence
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pytest
@@ -10,11 +11,13 @@ from rasterio.enums import Resampling
 from shapely.geometry import Polygon
 from upath import UPath
 
-from rslearn.config import LayerConfig
+from rslearn.config import DatasetConfig, LayerConfig
 from rslearn.const import WGS84_PROJECTION
 from rslearn.data_sources.data_source import Item, ItemType
-from rslearn.dataset import Window
+from rslearn.data_sources.stac import SourceItem
+from rslearn.dataset import Dataset, Window, WindowLayerData
 from rslearn.dataset.compositing import BandSetCompositeRequest, Compositor
+from rslearn.dataset.manage import materialize_window
 from rslearn.dataset.materialize import RasterMaterializer, resolve_nodata_value
 from rslearn.dataset.remap import Remapper
 from rslearn.dataset.storage.file import FileWindowStorage
@@ -441,3 +444,123 @@ def test_raster_materializer_with_per_layer_storage(
     assert len(arrays) == 2
     for arr in arrays:
         assert arr.array.shape == (1, 1, 4, 4)
+
+
+def test_sentinel1_retries_and_resumes_by_group(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pytest.importorskip("planetary_computer")
+    from rslearn.data_sources.planetary_computer import Sentinel1
+
+    layer_name = "sentinel1"
+    dataset = Dataset(
+        UPath(tmp_path),
+        dataset_config=DatasetConfig.model_validate(
+            {
+                "layers": {
+                    layer_name: {
+                        "type": "raster",
+                        "band_sets": [
+                            {"bands": ["vv"], "dtype": "float32", "nodata_value": 0}
+                        ],
+                        "data_source": {
+                            "class_path": "rslearn.data_sources.planetary_computer.Sentinel1",
+                            "ingest": False,
+                        },
+                    }
+                }
+            }
+        ),
+    )
+    window = Window(
+        storage=dataset.storage,
+        group="default",
+        name="hru_1234",
+        projection=WGS84_PROJECTION,
+        bounds=(0, 0, 4, 4),
+        time_range=None,
+        data_factory=PerItemGroupStorageFactory(),
+    )
+    window.save()
+    start = datetime(2025, 1, 6, tzinfo=UTC)
+    periods = [
+        (start + i * timedelta(days=30), start + (i + 1) * timedelta(days=30))
+        for i in range(3)
+    ]
+    items = [
+        SourceItem(
+            name=f"scene-{i}",
+            geometry=STGeometry(
+                WGS84_PROJECTION, Polygon.from_bounds(0, 0, 4, 4), period
+            ),
+            asset_urls={"vv": f"https://example.invalid/{i}.tif?sig=private-sas"},
+            properties={},
+        )
+        for i, period in enumerate(periods)
+    ]
+    window.save_layer_datas(
+        {
+            layer_name: WindowLayerData(
+                layer_name, [[item.serialize()] for item in items], periods
+            )
+        }
+    )
+
+    source = Sentinel1(band_names=["vv"])
+    monkeypatch.setattr(
+        source, "get_asset_url", lambda item, asset: item.asset_urls[asset]
+    )
+    calls = []
+    fail = True
+
+    def read(url, projection, bounds, resampling):
+        idx = int(url.split("/")[-1].split(".")[0])
+        calls.append(idx)
+        if idx == 1 and fail:
+            logging.getLogger("rasterio._env").warning("HTTP 503 for %s", url)
+            try:
+                raise OSError(f"short range read for {url}")
+            except OSError as exc:
+                raise RuntimeError("Read failed") from exc
+        return np.full((1, 4, 4), idx + 1, dtype=np.float32), 0
+
+    monkeypatch.setattr(source, "_read_raster_from_url", read)
+
+    def materialize():
+        return materialize_window(
+            window,
+            dataset,
+            source,
+            dataset.get_tile_store(),
+            layer_name,
+            dataset.layers[layer_name],
+            retry_max_attempts=1,
+            retry_backoff=timedelta(0),
+        )
+
+    with pytest.raises(
+        RuntimeError, match=r"group 2/3.*short range read.*HTTP 503"
+    ) as caught:
+        materialize()
+    assert calls == [0, 1, 1]
+    assert window.is_layer_completed(layer_name, 0)
+    assert not window.is_layer_completed(layer_name, 1)
+    assert "private-sas" not in str(caught.value)
+    assert "private-sas" not in caplog.text
+    assert "short range read" in caplog.text
+
+    fail = False
+    assert materialize().materialize_attempts == 2
+    assert calls == [0, 1, 1, 1, 2]
+    assert materialize().skipped
+
+    raster_format = dataset.layers[layer_name].band_sets[0].instantiate_raster_format()
+    for idx, period in enumerate(periods):
+        assert window.is_layer_completed(layer_name, idx)
+        raster = window.data.read_raster(
+            layer_name, ["vv"], raster_format, group_idx=idx
+        )
+        assert np.all(raster.array == idx + 1)
+        assert raster.timestamps == [period]
