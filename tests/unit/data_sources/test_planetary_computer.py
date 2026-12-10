@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier, get_ident
 from typing import cast
 from unittest.mock import patch
 
@@ -308,8 +309,9 @@ def test_sentinel1_refreshes_near_expiry_sas(monkeypatch: pytest.MonkeyPatch) ->
     assert set(token_cache) == {"other-container"}
 
 
+@pytest.mark.parametrize("workers", [1, 2])
 def test_sentinel1_chunked_read_recovers_expired_block(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
 ) -> None:
     path = tmp_path / "rtc.tif"
     transform = affine.Affine(0.01, 0, -120, 0, -0.01, 46)
@@ -332,6 +334,7 @@ def test_sentinel1_chunked_read_recovers_expired_block(
 
     source = Sentinel1(band_names=["vv"])
     source.READ_BLOCK_SIZE = 4
+    source.READ_WORKERS = workers
     resampling = Resampling.bilinear
     expected, expected_nodata = source._read_raster_from_url(
         str(path), projection, bounds, resampling
@@ -341,9 +344,11 @@ def test_sentinel1_chunked_read_recovers_expired_block(
     active_url = expired
     opens = []
     blocks = []
+    threads = set()
+    first_read = Barrier(workers, timeout=5)
     open_raster = rasterio.open
 
-    def open_local_raster(url):
+    def open_local_raster(url, **kwargs):
         opens.append(url)
         return open_raster(path)
 
@@ -360,10 +365,16 @@ def test_sentinel1_chunked_read_recovers_expired_block(
 
         def read(self, *, window):
             nonlocal active_url
-            blocks.append((window.col_off, window.row_off))
-            if len(blocks) == 2:
+            thread = get_ident()
+            if thread not in threads:
+                threads.add(thread)
+                first_read.wait()
+            offset = (window.col_off, window.row_off)
+            if offset == (4, 0) and offset not in blocks:
+                blocks.append(offset)
                 active_url = renewed
                 raise RasterioIOError("Range read failed")
+            blocks.append(offset)
             return self.vrt.read(window=window)
 
     monkeypatch.setattr(source, "get_asset_url", lambda item, key: active_url)
@@ -380,5 +391,9 @@ def test_sentinel1_chunked_read_recovers_expired_block(
     )
     np.testing.assert_array_equal(actual, expected)
     assert nodata == expected_nodata
-    assert opens == [expired, renewed]
-    assert blocks == [(0, 0), (4, 0), (4, 0), (8, 0), (0, 4), (4, 4), (8, 4)]
+    assert len(threads) == workers
+    assert opens.count(expired) == workers
+    assert renewed in opens
+    assert sorted(blocks) == sorted(
+        [(0, 0), (4, 0), (4, 0), (8, 0), (0, 4), (4, 4), (8, 4)]
+    )

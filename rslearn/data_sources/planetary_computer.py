@@ -5,8 +5,11 @@ import tempfile
 import warnings
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
+from threading import Lock
+from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -31,7 +34,7 @@ from rslearn.data_sources.direct_materialize_data_source import (
     DirectMaterializeDataSource,
 )
 from rslearn.data_sources.stac import SourceItem, StacDataSource
-from rslearn.log_utils import get_logger
+from rslearn.log_utils import capture_rasterio_errors, describe_remote_error, get_logger
 from rslearn.tile_stores import TileStoreWithLayer
 from rslearn.utils.geometry import PixelBounds, Projection, STGeometry
 from rslearn.utils.interpolation import NODATA_VALUE, interpolate_to_grid
@@ -799,6 +802,7 @@ class Sentinel1(PlanetaryComputer):
     materialize_by_group = True
     SAS_REFRESH_MARGIN = timedelta(minutes=10)
     READ_BLOCK_SIZE = 1024
+    READ_WORKERS = 32
 
     def __init__(
         self,
@@ -884,59 +888,124 @@ class Sentinel1(PlanetaryComputer):
             projection.y_resolution,
             bounds[1] * projection.y_resolution,
         )
-        with ExitStack() as stack:
-            opened_url = None
-            vrt: WarpedVRT
-            result = None
-            nodata = None
+        blocks = [
+            RasterioWindow(
+                x, y, min(block_size, width - x), min(block_size, height - y)
+            )
+            for y in range(0, height, block_size)
+            for x in range(0, width, block_size)
+        ]
+        workers = min(self.READ_WORKERS, len(blocks))
+        url_lock = Lock()
+        output_lock = Lock()
+        signed_url: str | None = None
+        refresh_after = 0.0
+        result: npt.NDArray[Any] | None = None
+        nodata: float | None = None
 
-            def read_block(url: str, block: RasterioWindow) -> npt.NDArray[Any]:
-                nonlocal opened_url, vrt, nodata
-                if url != opened_url:
-                    stack.close()
-                    src = stack.enter_context(rasterio.open(url))
-                    vrt = stack.enter_context(
-                        WarpedVRT(
-                            src,
-                            crs=projection.crs,
-                            transform=transform,
-                            width=width,
-                            height=height,
-                            resampling=resampling,
+        def current_url() -> str:
+            nonlocal signed_url, refresh_after
+            with url_lock:
+                remaining = _sas_time_remaining(signed_url) if signed_url else None
+                if signed_url is None or (
+                    remaining is not None
+                    and remaining < self.SAS_REFRESH_MARGIN
+                    and (remaining <= timedelta(0) or monotonic() >= refresh_after)
+                ):
+                    signed_url = self.get_asset_url(item, asset_key)
+                    # The service may return the same still-valid signature.
+                    refresh_after = monotonic() + 30
+                return signed_url
+
+        def read_blocks(assigned: list[RasterioWindow]) -> None:
+            nonlocal result, nodata
+            with ExitStack() as stack, capture_rasterio_errors() as diagnostics:
+                opened_url = None
+                vrt: WarpedVRT
+                src_nodata = None
+
+                def read_block(url: str, block: RasterioWindow) -> npt.NDArray[Any]:
+                    nonlocal opened_url, vrt, src_nodata
+                    if url != opened_url:
+                        stack.close()
+                        src = stack.enter_context(rasterio.open(url, sharing=False))
+                        vrt = stack.enter_context(
+                            WarpedVRT(
+                                src,
+                                crs=projection.crs,
+                                transform=transform,
+                                width=width,
+                                height=height,
+                                resampling=resampling,
+                            )
                         )
-                    )
-                    nodata = src.nodata
-                    opened_url = url
-                return vrt.read(window=block)
+                        src_nodata = src.nodata
+                        opened_url = url
+                    return vrt.read(window=block)
 
-            for y in range(0, height, block_size):
-                for x in range(0, width, block_size):
-                    block = RasterioWindow(
-                        x, y, min(block_size, width - x), min(block_size, height - y)
-                    )
-                    url = self.get_asset_url(item, asset_key)
+                for block in assigned:
+                    x, y = int(block.col_off), int(block.row_off)
+                    diagnostics.clear()
                     try:
-                        pixels = read_block(url, block)
-                    except RasterioError:
-                        remaining = _sas_time_remaining(url)
-                        if remaining is None or remaining >= self.SAS_REFRESH_MARGIN:
-                            raise
-                        renewed_url = self.get_asset_url(item, asset_key)
-                        if renewed_url == url:
-                            raise
-                        logger.info(
-                            "Retrying Sentinel-1 %s %s block (%d, %d) with a refreshed SAS",
-                            item.name,
-                            asset_key,
-                            x,
-                            y,
+                        url = current_url()
+                        try:
+                            pixels = read_block(url, block)
+                        except RasterioError:
+                            remaining = _sas_time_remaining(url)
+                            if (
+                                remaining is None
+                                or remaining >= self.SAS_REFRESH_MARGIN
+                            ):
+                                raise
+                            renewed_url = current_url()
+                            if renewed_url == url:
+                                raise
+                            logger.info(
+                                "Retrying Sentinel-1 %s %s block (%d, %d) with a refreshed SAS",
+                                item.name,
+                                asset_key,
+                                x,
+                                y,
+                            )
+                            pixels = read_block(renewed_url, block)
+                    except Exception as exc:
+                        details = " | ".join(
+                            [*describe_remote_error(exc), *diagnostics]
                         )
-                        pixels = read_block(renewed_url, block)
-                    if result is None:
-                        result = np.empty(
-                            (pixels.shape[0], height, width), dtype=pixels.dtype
-                        )
-                    result[:, y : y + pixels.shape[1], x : x + pixels.shape[2]] = pixels
+                        raise RuntimeError(
+                            f"Sentinel-1 {item.name} {asset_key} block ({x}, {y}): {details}"
+                        ) from None
+                    with output_lock:
+                        if result is None:
+                            result = np.empty(
+                                (pixels.shape[0], height, width), dtype=pixels.dtype
+                            )
+                            nodata = src_nodata
+                        output = result
+                    output[:, y : y + pixels.shape[1], x : x + pixels.shape[2]] = pixels
+
+        if workers == 1:
+            read_blocks(blocks)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                jobs = [
+                    executor.submit(
+                        read_blocks,
+                        blocks[
+                            i * len(blocks) // workers : (i + 1)
+                            * len(blocks)
+                            // workers
+                        ],
+                    )
+                    for i in range(workers)
+                ]
+                try:
+                    for job in jobs:
+                        job.result()
+                except Exception:
+                    for job in jobs:
+                        job.cancel()
+                    raise
 
         assert result is not None
         return result, nodata
