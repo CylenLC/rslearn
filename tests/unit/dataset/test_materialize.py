@@ -3,7 +3,9 @@
 import logging
 import pathlib
 from collections.abc import Iterator, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -521,21 +523,32 @@ def test_sentinel_retries_and_resumes_by_group(
     calls = []
     fail = True
 
-    def read(url, projection, bounds, resampling):
+    def open_raster(url, **kwargs):
         idx = int(url.split("/")[-1].split(".")[0])
+        return nullcontext(SimpleNamespace(nodata=0, idx=idx))
+
+    def vrt(src, **kwargs):
+        return nullcontext(SimpleNamespace(read=lambda **kwargs: read(src.idx)))
+
+    def read(idx):
         calls.append(idx)
         if idx == 1 and fail:
-            logging.getLogger("rasterio._env").warning("HTTP 503 for %s", url)
+            logging.getLogger("rasterio._env").warning("HTTP 503 for scene %d", idx)
             try:
                 raise OSError(
-                    f"short range read for {url} and "
+                    f"short range read for https://example.invalid/{idx}.tif?sig=private-sas and "
                     "iw-vv.rtc.tiff?st=start&se=expiry&skoid=identity&sig=private-sas"
                 )
             except OSError as exc:
                 raise RuntimeError("Read failed") from exc
-        return np.full((1, 4, 4), idx + 1, dtype=np.float32), 0
+        return np.full((1, 4, 4), idx + 1, dtype=np.float32)
 
-    monkeypatch.setattr(source, "_read_raster_from_url", read)
+    monkeypatch.setattr(
+        planetary_computer,
+        "rasterio",
+        SimpleNamespace(open=open_raster, Env=planetary_computer.rasterio.Env),
+    )
+    monkeypatch.setattr(planetary_computer, "WarpedVRT", vrt)
 
     def materialize():
         return materialize_window(

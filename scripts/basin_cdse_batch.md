@@ -75,6 +75,10 @@ Completion records use `done_all/*.json`, not the previous `done/*.done`; previo
 S1/S2-only completion is never mistaken for complete three-sensor output.
 Planetary Computer Sentinel-1 and Sentinel-2 resume each prepared period
 independently and read large COG windows with up to 32 workers per asset. A
+COG HTTP request has a 20-second connect timeout and a 180-second transfer
+timeout. Transfers below 1 KiB/s for 45 seconds are aborted. The worker closes
+its raster handles and retries the block once before falling back to the
+period-level retry. A
 period is skipped only if its `completed` marker exists. TIFFs left by an older
 interrupted run without a marker are rebuilt. Retry logs identify the period
 and include sanitized GDAL diagnostics and exception details. Keep the prepared

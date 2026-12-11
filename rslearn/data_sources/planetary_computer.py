@@ -325,6 +325,21 @@ class _ChunkedPlanetaryComputer(PlanetaryComputer):
     SAS_REFRESH_MARGIN = timedelta(minutes=10)
     READ_BLOCK_SIZE = 1024
     READ_WORKERS = 32
+    COG_HTTP_OPTIONS = {
+        "GDAL_HTTP_CONNECTTIMEOUT": "20",
+        "GDAL_HTTP_TIMEOUT": "180",
+        "GDAL_HTTP_LOW_SPEED_LIMIT": "1024",
+        "GDAL_HTTP_LOW_SPEED_TIME": "45",
+        "GDAL_HTTP_MAX_RETRY": "0",
+    }
+
+    @override
+    def get_raster_metadata(
+        self, layer_name: str, item: Item, bands: list[str]
+    ) -> RasterMetadata:
+        """Apply the same network limits when opening a COG for metadata."""
+        with rasterio.Env(**self.COG_HTTP_OPTIONS):
+            return super().get_raster_metadata(layer_name, item, bands)
 
     @override
     def get_asset_url(self, item: SourceItem, asset_key: str) -> str:
@@ -359,11 +374,7 @@ class _ChunkedPlanetaryComputer(PlanetaryComputer):
     ) -> tuple[npt.NDArray[Any], float | None]:
         width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
         block_size = self.READ_BLOCK_SIZE
-        if width <= block_size and height <= block_size:
-            return super()._read_asset(item, asset_key, projection, bounds, resampling)
-
-        # Keep one destination grid for the entire asset. Reopen the source and
-        # VRT only when the signature changes, preserving GDAL's read cache.
+        # Keep one destination grid for the entire asset, including small windows.
         transform = affine.Affine(
             projection.x_resolution,
             0,
@@ -403,7 +414,11 @@ class _ChunkedPlanetaryComputer(PlanetaryComputer):
 
         def read_blocks(assigned: list[RasterioWindow]) -> None:
             nonlocal result, nodata
-            with ExitStack() as stack, capture_rasterio_errors() as diagnostics:
+            with (
+                rasterio.Env(**self.COG_HTTP_OPTIONS),
+                ExitStack() as stack,
+                capture_rasterio_errors() as diagnostics,
+            ):
                 opened_url = None
                 vrt: WarpedVRT
                 src_nodata = None
@@ -434,25 +449,21 @@ class _ChunkedPlanetaryComputer(PlanetaryComputer):
                         url = current_url()
                         try:
                             pixels = read_block(url, block)
-                        except RasterioError:
-                            remaining = _sas_time_remaining(url)
-                            if (
-                                remaining is None
-                                or remaining >= self.SAS_REFRESH_MARGIN
-                            ):
-                                raise
-                            renewed_url = current_url()
-                            if renewed_url == url:
-                                raise
-                            logger.info(
-                                "Retrying %s %s %s block (%d, %d) with a refreshed SAS",
+                        except RasterioError as exc:
+                            # libcurl aborts a stalled transfer; discard its
+                            # dataset and VRT so the next attempt reopens the COG.
+                            stack.close()
+                            opened_url = None
+                            logger.warning(
+                                "Retrying %s %s %s block (%d, %d) after reopening COG: %s",
                                 self.COLLECTION_NAME,
                                 item.name,
                                 asset_key,
                                 x,
                                 y,
+                                " | ".join([*describe_remote_error(exc), *diagnostics]),
                             )
-                            pixels = read_block(renewed_url, block)
+                            pixels = read_block(current_url(), block)
                     except Exception as exc:
                         details = " | ".join(
                             [*describe_remote_error(exc), *diagnostics]
