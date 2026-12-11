@@ -29,6 +29,7 @@ from filelock import FileLock
 from rasterio.warp import Resampling, reproject, transform_bounds
 from rasterio.windows import Window, bounds as window_bounds, from_bounds
 import requests
+from urllib.parse import urlsplit
 
 
 STAC = "https://stac.dataspace.copernicus.eu/v1"
@@ -58,21 +59,42 @@ def stamp(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def http(method, url, **kwargs):
-    """Retry transient failures, without logging signed URLs or response bodies."""
-    for attempt in range(5):
+def http(method, url, *, operation=None, **kwargs):
+    """Retry transient failures without printing URLs, bodies or credentials."""
+    label = operation or urlsplit(url).hostname
+    for attempt in range(1, 6):
+        started = time.monotonic()
         try:
-            r = requests.request(method, url, timeout=(20, 180), **kwargs)
-            if r.status_code in (429, 500, 502, 503, 504) and attempt < 4:
-                time.sleep(min(30, 2 ** attempt * 2))
-                continue
-            if not r.ok:
-                raise RuntimeError(f"HTTP {r.status_code} from {url.split('?')[0].split('/')[2]}")
-            return r
-        except (requests.Timeout, requests.ConnectionError):
-            if attempt == 4:
-                raise RuntimeError("Network request failed after retries") from None
-            time.sleep(2 ** attempt)
+            response = requests.request(method, url, timeout=(20, 180), **kwargs)
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+            reason = type(exc).__name__
+            # urllib3 may wrap a read timeout as requests.ConnectionError.
+            for arg in exc.args:
+                wrapped = getattr(arg, "reason", arg)
+                if type(wrapped).__name__ != "str":
+                    reason += f"/{type(wrapped).__name__}"
+        else:
+            if response.ok:
+                return response
+            reason = f"HTTP {response.status_code}"
+            if response.status_code not in (429, 500, 502, 503, 504):
+                raise RuntimeError(f"{label}: {reason}")
+        message = f"{label}: {reason} after {time.monotonic()-started:.1f}s (attempt {attempt}/5)"
+        if attempt == 5:
+            raise RuntimeError(message) from None
+        print(f"Retrying {message}", flush=True)
+        time.sleep(min(30, 2 ** (attempt - 1)))
+
+
+class M2MError(RuntimeError):
+    def __init__(self, endpoint, code, message):
+        self.code = code
+        self.invalid_filter = bool(re.search(
+            r"(?:invalid|unknown|not found|does not exist|unrecognized|not valid)",
+            f"{code} {message}", re.I,
+        )) and bool(re.search(r"filter|metadata field", f"{code} {message}", re.I))
+        safe_code = code if re.fullmatch(r"[A-Z0-9_]{1,64}", str(code)) else "UNKNOWN"
+        super().__init__(f"M2M {endpoint}: {safe_code}")
 
 
 class Services:
@@ -85,22 +107,69 @@ class Services:
 
     def api(self, endpoint, payload, reauthenticated=False):
         if self.m2m_auth is None:
-            j = http("POST", M2M + "login-token", json={
+            j = http("POST", M2M + "login-token", operation="M2M login-token", json={
                 "username": os.environ["M2M_USERNAME"],
                 "token": os.environ["M2M_TOKEN"],
             }).json()
             if j.get("errorCode") or not j.get("data"):
                 raise RuntimeError("M2M login failed; check token and account authorization")
             self.m2m_auth = j["data"]
-        for attempt in range(2):
-            j = http("POST", M2M + endpoint, json=payload,
-                     headers={"X-Auth-Token": self.m2m_auth}).json()
-            if j.get("errorCode") in ("AUTH_EXPIRED", "AUTH_INVALID", "AUTH_UNAUTHORIZED") and not reauthenticated:
-                self.m2m_auth = None
-                return self.api(endpoint, payload, reauthenticated=True)
-            if j.get("errorCode"):
-                raise RuntimeError(f"M2M {endpoint}: {j['errorCode']}")
-            return j["data"]
+        j = http("POST", M2M + endpoint, operation=f"M2M {endpoint}", json=payload,
+                 headers={"X-Auth-Token": self.m2m_auth}).json()
+        if j.get("errorCode") in ("AUTH_EXPIRED", "AUTH_INVALID", "AUTH_UNAUTHORIZED") and not reauthenticated:
+            print(f"Retrying M2M {endpoint} after renewing authentication ({j['errorCode']})", flush=True)
+            self.m2m_auth = None
+            return self.api(endpoint, payload, reauthenticated=True)
+        if j.get("errorCode"):
+            raise M2MError(endpoint, j["errorCode"], j.get("errorMessage"))
+        return j["data"]
+
+    def product_filter(self, dataset, *, stale=None):
+        path = self.cache / "m2m_filters" / f"{dataset}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(path) + ".lock"):
+            if path.exists():
+                try:
+                    cached = json.loads(path.read_text())
+                except (ValueError, UnicodeError):
+                    cached = None
+                if isinstance(cached, str) and cached and cached != stale:
+                    return cached
+            filters = self.api("dataset-filters", {"datasetName": dataset})
+            field = next((x["id"] for x in filters
+                          if x["fieldLabel"] == "Landsat Product Identifier L1"), None)
+            if not isinstance(field, str) or not field:
+                raise RuntimeError(f"M2M product identifier field missing for {dataset}")
+            atomic_json(path, field)
+            return field
+
+    def search_product(self, dataset, product):
+        def search(field):
+            result = self.api("scene-search", {
+                "datasetName": dataset, "maxResults": 10,
+                "sceneFilter": {"metadataFilter": {
+                    "filterType": "value", "filterId": field,
+                    "operand": "=", "value": product,
+                }},
+            })
+            return [x for x in result.get("results") or [] if x["displayId"] == product]
+
+        field = self.product_filter(dataset)
+        try:
+            found = search(field)
+        except M2MError as exc:
+            if not exc.invalid_filter:
+                raise
+            found = []
+        if not found:
+            # Some invalid IDs are returned as an empty search rather than an error.
+            updated = self.product_filter(dataset, stale=field)
+            if updated != field:
+                print(f"Retrying M2M scene-search with refreshed field for {dataset}", flush=True)
+                found = search(updated)
+        if len(found) != 1:
+            raise RuntimeError(f"No unique M2M match for {product}")
+        return found[0]
 
     def metadata(self, product):
         directory = self.cache / "mtl" / product
@@ -108,21 +177,10 @@ class Services:
         path = directory / f"{product}_MTL.txt"
         with FileLock(str(path) + ".lock"):
             if not path.exists():
-                filters = self.api("dataset-filters", {"datasetName": "landsat_ot_c2_l1"})
-                field = next(x["id"] for x in filters
-                             if x["fieldLabel"] == "Landsat Product Identifier L1")
-                found = self.api("scene-search", {
-                    "datasetName": "landsat_ot_c2_l1", "maxResults": 10,
-                    "sceneFilter": {"metadataFilter": {
-                        "filterType": "value", "filterId": field,
-                        "operand": "=", "value": product,
-                    }},
-                })["results"]
-                found = [x for x in found if x["displayId"] == product]
-                if len(found) != 1:
-                    raise RuntimeError(f"No unique M2M match for {product}")
+                dataset = "landsat_ot_c2_l1"
+                found = self.search_product(dataset, product)
                 options = self.api("download-options", {
-                    "datasetName": "landsat_ot_c2_l1", "entityIds": [found[0]["entityId"]],
+                    "datasetName": dataset, "entityIds": [found["entityId"]],
                 })
                 entries = [s for o in options for s in o.get("secondaryDownloads") or []
                            if s.get("displayId", "").upper() == product + "_MTL.TXT"]
