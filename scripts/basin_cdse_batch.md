@@ -93,10 +93,15 @@ is not automatically uploaded.
   the returned scene metadata. Never invert a multi-scene physical-value mosaic.
 - Read native 30 m pixels (B8: 15 m), in at most 512x512 source tiles per request.
   The batch defaults to four concurrent CDSE tile requests per scene and band
-  group. Use `--landsat-workers 1` for serial requests or lower concurrency if
-  the service throttles sustained traffic.
+  group. Idle workers take the next queued tile while responses are merged in
+  source order. At most twice the worker count of tiles are kept in the queue,
+  in flight, or waiting to be merged. Use `--landsat-workers 1` for serial
+  requests or lower concurrency if the service throttles sustained traffic.
   Float32 reflectance/temperature is inverted using each scene's MTL, rounded to
   uint16 DN and only then reprojected with nearest neighbor to the S1/S2 window.
+  Tiles already in the target CRS are warped into their footprint on the output
+  grid. Cross-CRS tiles keep the original full-grid warp because cropping can
+  change GDAL's nearest-neighbor choices.
 - Composite the first scene valid in all 11 bands at a location. Scene selection
   uses scene cloud metadata, not a per-pixel cloud mask. Clouds and snow may remain.
 - Default maximum 20 candidates per period; adjust `--max-scenes` if needed.

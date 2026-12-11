@@ -1,0 +1,108 @@
+"""Regression tests for the Landsat tile read and warp pipeline."""
+
+from threading import Event
+
+import numpy as np
+import pytest
+from affine import Affine
+from rasterio.crs import CRS
+from rasterio.warp import reproject, transform
+from rasterio.windows import Window
+from rasterio.windows import transform as window_transform
+
+pytest.importorskip("filelock")
+
+from scripts import basin_cdse_batch as batch  # noqa: E402
+
+
+@pytest.mark.parametrize("dst_epsg", [32618, 32619])
+@pytest.mark.parametrize("source_res", [15, 30])
+def test_tile_warp_matches_full_grid_at_boundaries(dst_epsg, source_res):
+    src_crs = CRS.from_epsg(32618)
+    dst_crs = CRS.from_epsg(dst_epsg)
+
+    # Place the fixture along the zone 18/19 boundary. Shift the output grid
+    # relative to the source so the comparison also exercises partial pixels.
+    def center(crs):
+        return [coords[0] for coords in transform("EPSG:4326", crs, [-72], [43])]
+
+    sx, sy = center(src_crs)
+    dx, dy = center(dst_crs)
+    src_transform = Affine(
+        source_res, 0, sx - 64 * source_res, 0, -source_res, sy + 64 * source_res
+    )
+    dst_transform = Affine(10, 0, dx - 733, 0, -10, dy + 807)
+    height, width = 183, 195
+    expected = np.zeros((height, width), dtype="uint16")
+    actual = np.zeros_like(expected)
+    source = np.arange(1, 129**2 + 1, dtype="uint16").reshape(129, 129)
+    source[31:36, :] = 0
+    source[:, 62:67] = 0
+    saw_smaller_window = False
+    for y in range(0, 129, 32):
+        for x in range(0, 129, 32):
+            tile = Window(x, y, min(32, 129 - x), min(32, 129 - y))
+            dn = source[y : y + int(tile.height), x : x + int(tile.width)]
+            kwargs = dict(
+                src_transform=window_transform(tile, src_transform),
+                src_crs=src_crs,
+                dst_crs=dst_crs,
+                src_nodata=0,
+                dst_nodata=0,
+                resampling=batch.Resampling.nearest,
+            )
+            full = np.zeros_like(expected)
+            reproject(dn, full, dst_transform=dst_transform, **kwargs)
+            valid = full > 0
+            expected[valid] = full[valid]
+
+            destination = batch.tile_destination(
+                tile, src_transform, src_crs, dst_transform, dst_crs, height, width
+            )
+            if destination is None:
+                assert not valid.any()
+                continue
+            (rows, cols), sub_transform = destination
+            view = actual[rows, cols]
+            saw_smaller_window |= view.size < actual.size
+            sub = np.zeros_like(view)
+            reproject(dn, sub, dst_transform=sub_transform, **kwargs)
+            # Compare the entire per-tile result, including outside the crop.
+            expanded = np.zeros_like(full)
+            expanded[rows, cols] = sub
+            np.testing.assert_array_equal(expanded, full)
+            good = sub > 0
+            view[good] = sub[good]
+
+    assert expected.any() and (expected == 0).any()
+    assert saw_smaller_window == (dst_crs == src_crs)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_tile_queue_replenishes_before_slow_tile_and_preserves_order():
+    started = []
+    original_started = Event()
+    next_started = Event()
+    workers = 4
+
+    def tiles():
+        for index in range(20):
+            started.append(index)
+            yield index
+
+    def fetch(index):
+        if index == 0:
+            original_started.set()
+            # Request 4 must start while 0 is still in flight. The original
+            # four-at-a-time batch would wait for 0 before submitting 4.
+            assert next_started.wait(5)
+        elif index == workers:
+            assert original_started.wait(5)
+            assert len(started) <= 2 * workers
+            next_started.set()
+        return index * 10
+
+    responses = batch.iter_tile_responses(fetch, tiles(), workers)
+    assert next(responses) == (0, 0)
+    assert len(started) == 2 * workers
+    assert list(responses) == [(i, i * 10) for i in range(1, 20)]

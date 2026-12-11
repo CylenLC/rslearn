@@ -17,7 +17,9 @@ import shutil
 import subprocess
 import tarfile
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from itertools import islice
 from threading import Lock
 from datetime import datetime, timedelta
@@ -353,6 +355,47 @@ def inverse_dn(physical, band, mtl):
     return (radiance - v("RADIANCE_ADD")) / v("RADIANCE_MULT")
 
 
+def iter_tile_responses(fetch, tiles, workers):
+    """Keep requests queued for idle workers, yielding responses in tile order."""
+    tiles = iter(tiles)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        # At most two requests per worker are queued, in flight, or held for
+        # merging. A free worker starts the next queued request immediately.
+        pending = deque((tile, executor.submit(fetch, tile))
+                        for tile in islice(tiles, 2 * workers))
+        try:
+            while pending:
+                tile, response = pending.popleft()
+                yield tile, response.result()
+                next_tile = next(tiles, None)
+                if next_tile is not None:
+                    pending.append((next_tile, executor.submit(fetch, next_tile)))
+        finally:
+            for _, response in pending:
+                response.cancel()
+
+
+def tile_destination(tile, src_transform, src_crs, dst_transform, dst_crs, height, width):
+    """Return the output slice and transform used to warp this tile."""
+    if src_crs != dst_crs:
+        # GDAL approximates nonlinear transforms in chunks. Changing the
+        # destination extent can change nearest-neighbor choices across UTM
+        # zones, so keep the original warp grid for those tiles.
+        return (slice(0, height), slice(0, width)), dst_transform
+
+    # The Landsat and rslearn grids are north-up. Include a one-pixel margin
+    # around the source footprint to allow for rounding at tile boundaries.
+    box = window_bounds(tile, src_transform)
+    window = from_bounds(*box, transform=dst_transform)
+    x0 = max(0, math.floor(window.col_off) - 1)
+    y0 = max(0, math.floor(window.row_off) - 1)
+    x1 = min(width, math.ceil(window.col_off + window.width) + 1)
+    y1 = min(height, math.ceil(window.row_off + window.height) + 1)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    return (slice(y0, y1), slice(x0, x1)), dst_transform * Affine.translation(x0, y0)
+
+
 def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, tile_size, workers=1):
     """Read source-grid tiles; invert before nearest-neighbor reprojection."""
     result = np.zeros((11, height, width), dtype="uint16")
@@ -379,33 +422,35 @@ def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, ti
         def fetch(tile):
             return service.process(scene, group, crs, transform, tile)
 
-        # Keep at most one batch of responses in memory and apply them in source
-        # order. Only HTTP reads overlap; DN conversion and writes stay serial.
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            while batch := list(islice(tiles, workers)):
-                for tile, (values, size) in zip(batch, executor.map(fetch, batch), strict=True):
-                    col, row = int(tile.col_off), int(tile.row_off)
-                    print(f"  {scene['id']} bands={group} tile={col},{row} received={size}", flush=True)
-                    if values is None:
-                        continue
-                    mask = values[-1] > 0
-                    for index, b in enumerate(group):
-                        valid = mask & np.isfinite(values[index])
-                        if b >= 10:
-                            valid &= values[index] > 0
-                        dn = np.zeros(values[index].shape, dtype="uint16")
-                        recovered = inverse_dn(values[index][valid].astype("float64"), b, mtl)
-                        rounded = np.rint(recovered)
-                        if not np.isfinite(rounded).all() or np.any((rounded < 1) | (rounded > 65535)):
-                            raise RuntimeError(f"Invalid recovered DN for {scene['id']} B{b}")
-                        dn[valid] = rounded.astype("uint16")
-                        dest = np.zeros((height, width), dtype="uint16")
-                        reproject(dn, dest, src_transform=rasterio.windows.transform(tile, transform),
-                                  src_crs=crs, dst_transform=dst_transform, dst_crs=dst_crs,
-                                  src_nodata=0, dst_nodata=0, resampling=Resampling.nearest)
-                        # Tiles do not overlap in the source grid.
-                        good = dest > 0
-                        result[b-1][good] = dest[good]
+        with closing(iter_tile_responses(fetch, tiles, workers)) as responses:
+            for tile, (values, size) in responses:
+                col, row = int(tile.col_off), int(tile.row_off)
+                print(f"  {scene['id']} bands={group} tile={col},{row} received={size}", flush=True)
+                if values is None:
+                    continue
+                destination = tile_destination(tile, transform, crs, dst_transform, dst_crs, height, width)
+                if destination is None:
+                    continue
+                (rows, cols), tile_dst_transform = destination
+                tile_src_transform = rasterio.windows.transform(tile, transform)
+                mask = values[-1] > 0
+                for index, b in enumerate(group):
+                    valid = mask & np.isfinite(values[index])
+                    if b >= 10:
+                        valid &= values[index] > 0
+                    dn = np.zeros(values[index].shape, dtype="uint16")
+                    recovered = inverse_dn(values[index][valid].astype("float64"), b, mtl)
+                    rounded = np.rint(recovered)
+                    if not np.isfinite(rounded).all() or np.any((rounded < 1) | (rounded > 65535)):
+                        raise RuntimeError(f"Invalid recovered DN for {scene['id']} B{b}")
+                    dn[valid] = rounded.astype("uint16")
+                    view = result[b-1, rows, cols]
+                    dest = np.zeros_like(view)
+                    reproject(dn, dest, src_transform=tile_src_transform,
+                              src_crs=crs, dst_transform=tile_dst_transform, dst_crs=dst_crs,
+                              src_nodata=0, dst_nodata=0, resampling=Resampling.nearest)
+                    good = dest > 0
+                    view[good] = dest[good]
     return result
 
 
@@ -453,7 +498,9 @@ def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
             if saved.get("protocol") != PROTOCOL or saved["period"] != period:
                 raise RuntimeError("Landsat output protocol/time mismatch; use a new dataset")
             report.append(saved)
+            print(f"Skipping completed {name} landsat period {index+1}/{len(periods)}", flush=True)
             continue
+        print(f"Materializing {name} landsat period {index+1}/{len(periods)} {period}", flush=True)
         mosaic = np.zeros((11, height, width), dtype="uint16")
         scenes = service.scenes(bbox, period)
         used = []
