@@ -59,6 +59,12 @@ def stamp(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+class HTTPStatusError(RuntimeError):
+    def __init__(self, operation, status_code):
+        self.status_code = status_code
+        super().__init__(f"{operation}: HTTP {status_code}")
+
+
 def http(method, url, *, operation=None, **kwargs):
     """Retry transient failures without printing URLs, bodies or credentials."""
     label = operation or urlsplit(url).hostname
@@ -78,7 +84,7 @@ def http(method, url, *, operation=None, **kwargs):
                 return response
             reason = f"HTTP {response.status_code}"
             if response.status_code not in (429, 500, 502, 503, 504):
-                raise RuntimeError(f"{label}: {reason}")
+                raise HTTPStatusError(label, response.status_code)
         message = f"{label}: {reason} after {time.monotonic()-started:.1f}s (attempt {attempt}/5)"
         if attempt == 5:
             raise RuntimeError(message) from None
@@ -223,9 +229,9 @@ class Services:
             float(values[key])
         return values
 
-    def bearer(self):
+    def bearer(self, *, rejected=None):
         with self.oauth_lock:
-            if time.time() >= self.oauth_until:
+            if time.time() >= self.oauth_until or self.oauth == rejected:
                 j = http("POST", "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/"
                          "protocol/openid-connect/token", data={
                              "grant_type": "client_credentials",
@@ -235,6 +241,21 @@ class Services:
                 self.oauth = j["access_token"]
                 self.oauth_until = time.time() + int(j.get("expires_in", 300)) - 30
             return self.oauth
+
+    def process_request(self, request):
+        token = self.bearer()
+        for attempt in range(2):
+            try:
+                return http(
+                    "POST", "https://sh.dataspace.copernicus.eu/process/v1",
+                    operation="CDSE Process API", json=request,
+                    headers={"Authorization": "Bearer " + token, "Accept": "application/tar"},
+                )
+            except HTTPStatusError as exc:
+                if exc.status_code != 401 or attempt == 1:
+                    raise
+                print("Retrying CDSE Process API after HTTP 401 with renewed authentication", flush=True)
+                token = self.bearer(rejected=token)
 
     def scenes(self, bbox, period):
         # Cache metadata by exact search extent/time, not signed response URLs.
@@ -298,9 +319,7 @@ function updateOutputMetadata(s,i,o){o.userData={scenes:s.tiles};}
                 {"identifier": "userdata", "format": {"type": "application/json"}}]},
             "evalscript": script,
         }
-        response = http("POST", "https://sh.dataspace.copernicus.eu/process/v1", json=request,
-                        headers={"Authorization": "Bearer " + self.bearer(),
-                                 "Accept": "application/tar"})
+        response = self.process_request(request)
         image, metadata = None, None
         with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:*") as archive:
             for member in archive.getmembers():
