@@ -102,6 +102,12 @@ is not automatically uploaded.
   Tiles already in the target CRS are warped into their footprint on the output
   grid. Cross-CRS tiles keep the original full-grid warp because cropping can
   change GDAL's nearest-neighbor choices.
+- Skip a tile if all target pixels it could fill already have valid DN in all
+  11 bands from earlier scenes. For cross-CRS data, derive that potential
+  coverage using the original full-grid warp. Also skip tiles disjoint from
+  the convex envelope of the STAC scene footprint expanded by 1 km in the
+  source CRS. Keep boundary tiles and avoid using missing or invalid footprints
+  to reject requests. The log counts each kind of skipped request.
 - Composite the first scene valid in all 11 bands at a location. Scene selection
   uses scene cloud metadata, not a per-pixel cloud mask. Clouds and snow may remain.
 - Default maximum 20 candidates per period; adjust `--max-scenes` if needed.

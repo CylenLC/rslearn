@@ -28,9 +28,11 @@ import numpy as np
 import rasterio
 from affine import Affine
 from filelock import FileLock
-from rasterio.warp import Resampling, reproject, transform_bounds
+from rasterio.warp import Resampling, reproject, transform as transform_points, transform_bounds
 from rasterio.windows import Window, bounds as window_bounds, from_bounds
 import requests
+from shapely.errors import GEOSException
+from shapely.geometry import Polygon, box, shape
 from urllib.parse import urlsplit
 
 
@@ -396,7 +398,43 @@ def tile_destination(tile, src_transform, src_crs, dst_transform, dst_crs, heigh
     return (slice(y0, y1), slice(x0, x1)), dst_transform * Affine.translation(x0, y0)
 
 
-def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, tile_size, workers=1):
+def scene_support(scene, crs):
+    """Build a conservative outer bound for the STAC scene footprint."""
+    try:
+        geometry = shape(scene["geometry"])
+        if geometry.geom_type != "Polygon" or not geometry.is_valid or geometry.is_empty:
+            return None
+        west, south, east, north = geometry.bounds
+        if east - west > 10 or north - south > 10:
+            return None
+        outline = geometry.segmentize(0.02).exterior
+        xs, ys = transform_points("EPSG:4326", crs, *outline.xy)
+        if not np.isfinite(xs).all() or not np.isfinite(ys).all():
+            return None
+        # Use a convex envelope and retain tiles near the approximate STAC
+        # perimeter. Test in the source CRS, before any destination warp.
+        return Polygon(zip(xs, ys)).convex_hull.buffer(1000)
+    except (KeyError, TypeError, ValueError, AttributeError, GEOSException, rasterio.errors.RasterioError):
+        return None
+
+
+def tile_already_covered(covered, rows, cols, tile, warp_options, cross_crs):
+    """Check whether every target pixel the tile could reach is covered."""
+    region = covered[rows, cols]
+    if not cross_crs:
+        return bool(region.all())
+    if not region.any():
+        return False
+    # A cropped cross-CRS warp can differ from the original. Use the same
+    # full-grid warp of a uint16 tile of ones to bound every nonzero output.
+    potential = np.zeros(region.shape, dtype="uint16")
+    support = np.ones((int(tile.height), int(tile.width)), dtype="uint16")
+    reproject(support, potential, **warp_options)
+    return not np.any((potential != 0) & ~region)
+
+
+def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, tile_size,
+                  workers=1, *, covered=None):
     """Read source-grid tiles; invert before nearest-neighbor reprojection."""
     result = np.zeros((11, height, width), dtype="uint16")
     for group in ([1, 2, 3, 4, 5, 6, 7, 9, 10, 11], [8]):
@@ -419,20 +457,40 @@ def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, ti
             for col in range(x0, x1, tile_size)
         )
 
-        def fetch(tile):
-            return service.process(scene, group, crs, transform, tile)
+        footprint = scene_support(scene, crs)
+        skipped = {"outside_scene": 0, "outside_window": 0, "covered": 0}
 
-        with closing(iter_tile_responses(fetch, tiles, workers)) as responses:
-            for tile, (values, size) in responses:
+        def needed_tiles():
+            for tile in tiles:
+                if footprint is not None and footprint.disjoint(box(*window_bounds(tile, transform))):
+                    skipped["outside_scene"] += 1
+                    continue
+                destination = tile_destination(tile, transform, crs, dst_transform, dst_crs, height, width)
+                if destination is None:
+                    skipped["outside_window"] += 1
+                    continue
+                (rows, cols), tile_dst_transform = destination
+                warp_options = dict(
+                    src_transform=rasterio.windows.transform(tile, transform),
+                    src_crs=crs, dst_transform=tile_dst_transform, dst_crs=dst_crs,
+                    src_nodata=0, dst_nodata=0, resampling=Resampling.nearest,
+                )
+                if covered is not None and tile_already_covered(
+                    covered, rows, cols, tile, warp_options, crs != dst_crs
+                ):
+                    skipped["covered"] += 1
+                    continue
+                yield tile, rows, cols, warp_options
+
+        def fetch(job):
+            return service.process(scene, group, crs, transform, job[0])
+
+        with closing(iter_tile_responses(fetch, needed_tiles(), workers)) as responses:
+            for (tile, rows, cols, warp_options), (values, size) in responses:
                 col, row = int(tile.col_off), int(tile.row_off)
                 print(f"  {scene['id']} bands={group} tile={col},{row} received={size}", flush=True)
                 if values is None:
                     continue
-                destination = tile_destination(tile, transform, crs, dst_transform, dst_crs, height, width)
-                if destination is None:
-                    continue
-                (rows, cols), tile_dst_transform = destination
-                tile_src_transform = rasterio.windows.transform(tile, transform)
                 mask = values[-1] > 0
                 for index, b in enumerate(group):
                     valid = mask & np.isfinite(values[index])
@@ -446,11 +504,11 @@ def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, ti
                     dn[valid] = rounded.astype("uint16")
                     view = result[b-1, rows, cols]
                     dest = np.zeros_like(view)
-                    reproject(dn, dest, src_transform=tile_src_transform,
-                              src_crs=crs, dst_transform=tile_dst_transform, dst_crs=dst_crs,
-                              src_nodata=0, dst_nodata=0, resampling=Resampling.nearest)
+                    reproject(dn, dest, **warp_options)
                     good = dest > 0
                     view[good] = dest[good]
+        if any(skipped.values()):
+            print(f"  {scene['id']} bands={group} skipped={skipped}", flush=True)
     return result
 
 
@@ -504,13 +562,16 @@ def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
         mosaic = np.zeros((11, height, width), dtype="uint16")
         scenes = service.scenes(bbox, period)
         used = []
+        covered = None
         for scene in scenes[:max_scenes]:
             mtl, path = service.metadata(scene["id"])
-            array = scene_on_grid(service, scene, mtl, crs, transform, height, width, tile_size, workers)
+            array = scene_on_grid(service, scene, mtl, crs, transform, height, width,
+                                  tile_size, workers, covered=covered)
             added = first_valid_mosaic(mosaic, array)
             if added:
                 used.append({"id": scene["id"], "mtl_sha256": sha(path), "pixels": added})
-            if (mosaic > 0).all(axis=0).all():
+            covered = (mosaic > 0).all(axis=0)
+            if covered.all():
                 break
         coverage = float((mosaic > 0).all(axis=0).mean())
         if coverage == 0:

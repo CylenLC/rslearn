@@ -106,3 +106,75 @@ def test_tile_queue_replenishes_before_slow_tile_and_preserves_order():
     assert next(responses) == (0, 0)
     assert len(started) == 2 * workers
     assert list(responses) == [(i, i * 10) for i in range(1, 20)]
+
+
+@pytest.mark.parametrize("dst_epsg", [32618, 32619])
+def test_discarded_tiles_do_not_change_first_valid_mosaic(monkeypatch, dst_epsg):
+    src_crs = CRS.from_epsg(32618)
+    dst_crs = CRS.from_epsg(dst_epsg)
+    sx, sy = [p[0] for p in transform("EPSG:4326", src_crs, [-72], [43])]
+    dx, dy = [p[0] for p in transform("EPSG:4326", dst_crs, [-72], [43])]
+    src_transform = Affine(30, 0, sx - 5760, 0, -30, sy + 5760)
+    dst_transform = Affine(10, 0, dx - 4173, 0, -10, dy + 3617)
+    height, width = 900, 920
+    assets = {
+        f"B{band}": {
+            "proj:code": "EPSG:32618",
+            "proj:shape": [384, 384],
+            "proj:transform": tuple(src_transform),
+        }
+        for band in range(1, 12)
+    }
+    # Valid scene footprint ends before the easternmost tiles. Its STAC
+    # polygon is expressed in lon/lat.
+    footprint = [
+        src_transform * pt for pt in ((0, 0), (225, 0), (225, 384), (0, 384), (0, 0))
+    ]
+    scene = {
+        "id": "fixture",
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+                list(
+                    zip(*transform(src_crs, "EPSG:4326", *zip(*footprint)), strict=True)
+                )
+            ],
+        },
+        "assets": assets,
+    }
+    calls = []
+
+    class Service:
+        def process(self, scene, bands, crs, transform, tile):
+            calls.append(tile)
+            x, y = int(tile.col_off), int(tile.row_off)
+            mask = np.broadcast_to(
+                (np.arange(int(tile.width)) + x < 225),
+                (int(tile.height), int(tile.width)),
+            )
+            grid = np.arange(mask.size).reshape(mask.shape)
+            return np.stack([grid + band + x + y + 1 for band in bands] + [mask]), 1
+
+    # Existing coverage has varying DN and a gap across the middle of the image.
+    existing = np.ones((11, height, width), dtype="uint16")
+    existing[:, 324:478, :690] = 0
+    # One missing band must prevent the pixel being counted as fully covered.
+    existing[-1, 263:327, 391:489] = 0
+    real_support = batch.scene_support
+    monkeypatch.setattr(batch, "scene_support", lambda *args: None)
+    monkeypatch.setattr(batch, "inverse_dn", lambda value, band, mtl: value)
+    args = (Service(), scene, {}, dst_crs, dst_transform, height, width, 64, 4)
+    baseline = batch.scene_on_grid(*args)
+    request_count = len(calls)
+    calls.clear()
+    monkeypatch.setattr(batch, "scene_support", real_support)
+    optimized = batch.scene_on_grid(*args, covered=(existing > 0).all(axis=0))
+
+    assert 0 < len(calls) < request_count
+    assert any(int(tile.col_off) < 225 < tile.col_off + tile.width for tile in calls)
+    assert all(int(tile.col_off) < 270 for tile in calls)
+    expected = existing.copy()
+    actual = existing.copy()
+    assert batch.first_valid_mosaic(expected, baseline) > 0
+    assert batch.first_valid_mosaic(actual, optimized) > 0
+    np.testing.assert_array_equal(actual, expected)
