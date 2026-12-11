@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -103,20 +105,63 @@ def read_raster_window_from_tiles(
     if not needed:
         return dst
 
-    for src_bands, src_indexes, dst_indexes in needed:
-        src_bounds = tile_store.get_raster_bounds(item, src_bands, projection)
-        intersection = (
-            max(bounds[0], src_bounds[0]),
-            max(bounds[1], src_bounds[1]),
-            min(bounds[2], src_bounds[2]),
-            min(bounds[3], src_bounds[3]),
-        )
-        if intersection[2] <= intersection[0] or intersection[3] <= intersection[1]:
-            continue
+    def jobs():
+        for src_bands, src_indexes, dst_indexes in needed:
+            src_bounds = tile_store.get_raster_bounds(item, src_bands, projection)
+            intersection = (
+                max(bounds[0], src_bounds[0]),
+                max(bounds[1], src_bounds[1]),
+                min(bounds[2], src_bounds[2]),
+                min(bounds[3], src_bounds[3]),
+            )
+            if intersection[2] > intersection[0] and intersection[3] > intersection[1]:
+                yield src_bands, src_indexes, dst_indexes, intersection
 
-        raster_array = tile_store.read_raster(
-            item, src_bands, projection, intersection, resampling=resampling
-        )
+    def read_jobs():
+        tasks = iter(jobs())
+        concurrency = getattr(tile_store.tile_store, "raster_asset_workers", 1)
+        if concurrency == 1:
+            for src_bands, src_indexes, dst_indexes, intersection in tasks:
+                yield (
+                    src_indexes,
+                    dst_indexes,
+                    intersection,
+                    tile_store.read_raster(
+                        item, src_bands, projection, intersection, resampling=resampling
+                    ),
+                )
+            return
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            pending = deque()
+
+            def submit(job):
+                src_bands, src_indexes, dst_indexes, intersection = job
+                future = executor.submit(
+                    tile_store.read_raster,
+                    item,
+                    src_bands,
+                    projection,
+                    intersection,
+                    resampling=resampling,
+                )
+                return src_indexes, dst_indexes, intersection, future
+
+            try:
+                for _ in range(concurrency):
+                    job = next(tasks, None)
+                    if job is not None:
+                        pending.append(submit(job))
+                while pending:
+                    src_indexes, dst_indexes, intersection, future = pending.popleft()
+                    yield src_indexes, dst_indexes, intersection, future.result()
+                    job = next(tasks, None)
+                    if job is not None:
+                        pending.append(submit(job))
+            finally:
+                for _, _, _, future in pending:
+                    future.cancel()
+
+    for src_indexes, dst_indexes, intersection, raster_array in read_jobs():
         src = raster_array.array  # (C_src, T, H_int, W_int)
 
         if dst is None:

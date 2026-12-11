@@ -514,6 +514,8 @@ class Sentinel2(_ChunkedPlanetaryComputer):
     """
 
     COLLECTION_NAME = "sentinel-2-l2a"
+    READ_WORKERS = 8
+    raster_asset_workers = 2
 
     BANDS = {
         "B01": ["B01"],
