@@ -119,8 +119,13 @@ is not automatically uploaded.
   for the training modality's multiresolution treatment.
 - MTL requests have a per-scene file lock and atomic writes. Bounded network retries
   do not bypass quota or authorization errors. Review CDSE PU usage after the pilot.
-- Adjacent basins may read overlapping imagery again. Only searches/MTLs are cached;
-  a spatial scene-tile cache is not implemented.
+- CDSE downloads are cached on a fixed native grid anchored at each scene
+  asset's origin. Adjacent basins share the same source tiles under
+  `cache/landsat_cdse/source_tiles`. Cached tiles are assembled into the same
+  native windows the original warp used, preserving its cross-CRS behavior.
+  The cache defaults to 16 GiB and evicts least recently used entries. Set
+  `--landsat-cache-gib 0` to use the original direct window requests instead.
+  Tile logs report cache hits, misses and newly received response bytes.
 - Peak memory scales with the entire basin bounding box (several 11-band arrays).
   Very large basins need ample RAM or spatial tiling before running this pipeline.
 - Changing the grid, protocol, credentials or source selection on a previously

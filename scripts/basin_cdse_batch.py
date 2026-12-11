@@ -11,7 +11,6 @@ import io
 import json
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -20,20 +19,22 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
-from itertools import islice
-from threading import Lock, local
 from datetime import datetime, timedelta
+from itertools import islice
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock, local
+from urllib.parse import urlsplit
 
 import numpy as np
 import rasterio
+import requests
 from affine import Affine
 from filelock import FileLock
 from rasterio.warp import Resampling, reproject, transform as transform_points, transform_bounds
 from rasterio.windows import Window, bounds as window_bounds, from_bounds
-import requests
 from shapely.errors import GEOSException
 from shapely.geometry import Polygon, box, shape
-from urllib.parse import urlsplit
 
 
 STAC = "https://stac.dataspace.copernicus.eu/v1"
@@ -42,6 +43,7 @@ M2M = "https://m2m.cr.usgs.gov/api/api/json/stable/"
 BANDS = [f"B{i}" for i in range(1, 12)]
 BAND_DIR = "_".join(BANDS)
 PROTOCOL = "cdse-l1-native-dn-nearest-v1"
+TILE_CACHE_VERSION = "process-float32-native-v1"
 
 
 def atomic_json(path, value):
@@ -108,6 +110,72 @@ class M2MError(RuntimeError):
         super().__init__(f"M2M {endpoint}: {safe_code}")
 
 
+class ProcessTileCache:
+    """Disk cache for validated CDSE source tiles, with a byte limit."""
+
+    def __init__(self, directory, max_bytes):
+        self.directory = directory
+        self.max_bytes = max_bytes
+        directory.mkdir(parents=True, exist_ok=True)
+        # The batch lock gives this process exclusive use of the cache. Remove
+        # unfinished writes left by a previous interruption.
+        for path in directory.glob("*.part"):
+            path.unlink(missing_ok=True)
+        self.entries = {}
+        self.size = 0
+        for path in sorted(directory.glob("*.npy"), key=lambda p: p.stat().st_mtime):
+            size = path.stat().st_size
+            self.entries[path] = size
+            self.size += size
+        self.lock = Lock()
+        self.key_locks = [Lock() for _ in range(64)]
+        self.trim()
+
+    def trim(self):
+        while self.size > self.max_bytes:
+            path = next(iter(self.entries))
+            path.unlink(missing_ok=True)
+            self.size -= self.entries.pop(path)
+
+    def read(self, key, fetch):
+        with self.key_locks[int(key[:4], 16) % len(self.key_locks)]:
+            return self._read(key, fetch)
+
+    def _read(self, key, fetch):
+        path = self.directory / f"{key}.npy"
+        with self.lock:
+            try:
+                with path.open("rb") as f:
+                    pixels = np.load(f, allow_pickle=False)
+            except FileNotFoundError:
+                pass
+            except (ValueError, EOFError):
+                path.unlink(missing_ok=True)
+                self.size -= self.entries.pop(path, 0)
+            else:
+                path.touch()
+                size = self.entries.pop(path)
+                self.entries[path] = size
+                return (pixels if pixels.size else None), 0
+        pixels, received = fetch()
+        # Cache empty, successful responses too; exceptions never reach this point.
+        with NamedTemporaryFile(dir=self.directory, suffix=".part", delete=False) as f:
+            tmp = Path(f.name)
+            try:
+                np.save(f, pixels if pixels is not None else np.empty(0, dtype="float32"),
+                        allow_pickle=False)
+                f.close()
+                with self.lock:
+                    size = tmp.stat().st_size
+                    tmp.replace(path)
+                    self.size += size - self.entries.pop(path, 0)
+                    self.entries[path] = size
+                    self.trim()
+            finally:
+                tmp.unlink(missing_ok=True)
+        return pixels, received
+
+
 class Services:
     def __init__(self, cache):
         self.cache = cache
@@ -115,6 +183,40 @@ class Services:
         self.oauth = None
         self.oauth_until = 0
         self.oauth_lock = Lock()
+        self.tile_cache = None
+
+    def cached_window(self, scene, bands, crs, transform, window, tile_size, *, session):
+        """Assemble the original warp input from shared, source-aligned tiles."""
+        asset_shape = scene["assets"][f"B{bands[0]}"]["proj:shape"]
+        x0, y0, width, height = map(int, window.flatten())
+        x1, y1 = x0 + width, y0 + height
+        result = None
+        received = hits = misses = 0
+        for y in range(y0 // tile_size * tile_size, y1, tile_size):
+            for x in range(x0 // tile_size * tile_size, x1, tile_size):
+                tile = Window(x, y, min(tile_size, asset_shape[1] - x),
+                              min(tile_size, asset_shape[0] - y))
+                key = hashlib.sha256(json.dumps([
+                    TILE_CACHE_VERSION, COLLECTION, scene["id"], scene["properties"]["datetime"],
+                    bands, crs.to_string(), list(transform), list(tile.flatten()),
+                ]).encode()).hexdigest()
+                pixels, size = self.tile_cache.read(
+                    key, lambda: self.process(scene, bands, crs, transform, tile, session=session)
+                )
+                received += size
+                hits += size == 0
+                misses += size != 0
+                if pixels is None:
+                    continue
+                if result is None:
+                    result = np.zeros((len(bands) + 1, height, width), dtype=pixels.dtype)
+                left, top = max(x0, x), max(y0, y)
+                right = min(x1, x + int(tile.width))
+                bottom = min(y1, y + int(tile.height))
+                result[:, top-y0:bottom-y0, left-x0:right-x0] = pixels[
+                    :, top-y:bottom-y, left-x:right-x
+                ]
+        return result, received, hits, misses
 
     def api(self, endpoint, payload, reauthenticated=False):
         if self.m2m_auth is None:
@@ -344,7 +446,8 @@ function updateOutputMetadata(s,i,o){o.userData={scenes:s.tiles};}
             raise RuntimeError("Process API returned a different scene")
         with rasterio.io.MemoryFile(image) as mem, mem.open() as src:
             expected = rasterio.windows.transform(window, transform)
-            if src.crs != crs or not src.transform.almost_equals(expected):
+            if (src.crs != crs or not src.transform.almost_equals(expected)
+                    or (src.width, src.height, src.count) != (window.width, window.height, len(bands) + 1)):
                 raise RuntimeError("Process API native pixel grid mismatch")
             return src.read(), len(response.content)
 
@@ -446,7 +549,7 @@ def tile_already_covered(covered, rows, cols, tile, warp_options, cross_crs):
 
 
 def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, tile_size,
-                  workers=1, *, covered=None):
+                  workers=1, *, covered=None, use_tile_cache=False):
     """Read source-grid tiles; invert before nearest-neighbor reprojection."""
     result = np.zeros((11, height, width), dtype="uint16")
     for group in ([1, 2, 3, 4, 5, 6, 7, 9, 10, 11], [8]):
@@ -495,12 +598,17 @@ def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, ti
                 yield tile, rows, cols, warp_options
 
         def fetch(job, session):
-            return service.process(scene, group, crs, transform, job[0], session=session)
+            if use_tile_cache:
+                return service.cached_window(scene, group, crs, transform, job[0], tile_size,
+                                             session=session)
+            values, size = service.process(scene, group, crs, transform, job[0], session=session)
+            return values, size, 0, 0
 
         with closing(iter_tile_responses(fetch, needed_tiles(), workers)) as responses:
-            for (tile, rows, cols, warp_options), (values, size) in responses:
+            for (tile, rows, cols, warp_options), (values, size, hits, misses) in responses:
                 col, row = int(tile.col_off), int(tile.row_off)
-                print(f"  {scene['id']} bands={group} tile={col},{row} received={size}", flush=True)
+                print(f"  {scene['id']} bands={group} tile={col},{row} received={size}"
+                      f" cache_hits={hits} cache_misses={misses}", flush=True)
                 if values is None:
                     continue
                 mask = values[-1] > 0
@@ -578,7 +686,8 @@ def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
         for scene in scenes[:max_scenes]:
             mtl, path = service.metadata(scene["id"])
             array = scene_on_grid(service, scene, mtl, crs, transform, height, width,
-                                  tile_size, workers, covered=covered)
+                                  tile_size, workers, covered=covered,
+                                  use_tile_cache=service.tile_cache is not None)
             added = first_valid_mosaic(mosaic, array)
             if added:
                 used.append({"id": scene["id"], "mtl_sha256": sha(path), "pixels": added})
@@ -636,9 +745,13 @@ def main():
     parser.add_argument("--tile-size", type=int, default=512)
     parser.add_argument("--max-scenes", type=int, default=20)
     parser.add_argument("--landsat-workers", type=int, default=4, help="Concurrent CDSE tile requests")
+    parser.add_argument("--landsat-cache-gib", type=float, default=16,
+                        help="Shared source tile cache size in GiB (0 disables caching)")
     args = parser.parse_args()
     if args.landsat_workers < 1:
         parser.error("--landsat-workers must be positive")
+    if not math.isfinite(args.landsat_cache_gib) or args.landsat_cache_gib < 0:
+        parser.error("--landsat-cache-gib must be finite and nonnegative")
     if args.cleanup and not args.oss_prefix:
         parser.error("--cleanup requires --oss-prefix")
     if args.tile_size < 16 or args.tile_size > 2500:
@@ -658,6 +771,10 @@ def main():
     names = [args.window] if args.window else (root / "window_names.txt").read_text().splitlines()
     service = Services(root / "cache/landsat_cdse")
     with FileLock(str(root / "batch_all.lock"), timeout=0):
+        if args.landsat_cache_gib:
+            service.tile_cache = ProcessTileCache(
+                service.cache / "source_tiles", int(args.landsat_cache_gib * 2**30)
+            )
         for name in names:
             if not name:
                 continue

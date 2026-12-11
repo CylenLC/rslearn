@@ -146,6 +146,48 @@ def test_tile_workers_reuse_separate_sessions_and_close_them(monkeypatch):
     assert all(session.closed for session in sessions)
 
 
+def test_cached_window_reuses_source_tiles_and_restores_original_bounds(tmp_path):
+    service = batch.Services(tmp_path)
+    directory = tmp_path / "source_tiles"
+    service.tile_cache = batch.ProcessTileCache(directory, 100_000)
+    scene = {
+        "id": "one-scene",
+        "properties": {"datetime": "2025-01-06T12:00:00Z"},
+        "assets": {"B1": {"proj:shape": [67, 58]}},
+    }
+    crs = CRS.from_epsg(32618)
+    grid = Affine(30, 0, 500000, 0, -30, 4500000)
+    values = np.arange(67 * 58, dtype="float32").reshape(67, 58)
+    values[32:64, :32] = 0
+    source = np.stack([values, values != 0])
+    calls = []
+
+    def process(scene, bands, crs, grid, tile, *, session):
+        x, y, w, h = map(int, tile.flatten())
+        assert x % 32 == y % 32 == 0
+        assert w <= 32 and h <= 32
+        calls.append(tile)
+        pixels = source[:, y : y + h, x : x + w]
+        return (pixels if pixels[1].any() else None), 200
+
+    service.process = process
+    pixels, received, hits, misses = service.cached_window(
+        scene, [1], crs, grid, Window(7, 9, 51, 58), 32, session=None
+    )
+    np.testing.assert_array_equal(pixels, source[:, 9:, 7:])
+    assert (hits, misses, received) == (0, 6, 1200)
+    assert len(calls) == 6
+
+    # Reload from disk and read a different basin's window into the same scene.
+    service.tile_cache = batch.ProcessTileCache(directory, 100_000)
+    pixels, received, hits, misses = service.cached_window(
+        scene, [1], crs, grid, Window(24, 21, 26, 38), 32, session=None
+    )
+    np.testing.assert_array_equal(pixels, source[:, 21:59, 24:50])
+    assert (hits, misses, received) == (4, 0, 0)
+    assert len(calls) == 6
+
+
 def test_cdse_session_preserved_through_retry_and_oauth_refresh(monkeypatch, tmp_path):
     service = batch.Services(tmp_path)
     service.oauth = "old"
