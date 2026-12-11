@@ -19,9 +19,9 @@ import tarfile
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from itertools import islice
-from threading import Lock
+from threading import Lock, local
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -69,13 +69,14 @@ class HTTPStatusError(RuntimeError):
         super().__init__(f"{operation}: HTTP {status_code}")
 
 
-def http(method, url, *, operation=None, **kwargs):
+def http(method, url, *, operation=None, session=None, **kwargs):
     """Retry transient failures without printing URLs, bodies or credentials."""
     label = operation or urlsplit(url).hostname
+    send = session.request if session is not None else requests.request
     for attempt in range(1, 6):
         started = time.monotonic()
         try:
-            response = requests.request(method, url, timeout=(20, 180), **kwargs)
+            response = send(method, url, timeout=(20, 180), **kwargs)
         except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
             reason = type(exc).__name__
             # urllib3 may wrap a read timeout as requests.ConnectionError.
@@ -246,13 +247,13 @@ class Services:
                 self.oauth_until = time.time() + int(j.get("expires_in", 300)) - 30
             return self.oauth
 
-    def process_request(self, request):
+    def process_request(self, request, *, session=None):
         token = self.bearer()
         for attempt in range(2):
             try:
                 return http(
                     "POST", "https://sh.dataspace.copernicus.eu/process/v1",
-                    operation="CDSE Process API", json=request,
+                    operation="CDSE Process API", json=request, session=session,
                     headers={"Authorization": "Bearer " + token, "Accept": "application/tar"},
                 )
             except HTTPStatusError as exc:
@@ -295,7 +296,7 @@ class Services:
         atomic_json(path, features)
         return features
 
-    def process(self, scene, bands, crs, transform, window):
+    def process(self, scene, bands, crs, transform, window, *, session=None):
         box = window_bounds(window, transform)
         date = stamp(scene["properties"]["datetime"])
         names = [f"B{b:02d}" for b in bands]
@@ -323,7 +324,7 @@ function updateOutputMetadata(s,i,o){o.userData={scenes:s.tiles};}
                 {"identifier": "userdata", "format": {"type": "application/json"}}]},
             "evalscript": script,
         }
-        response = self.process_request(request)
+        response = self.process_request(request, session=session)
         image, metadata = None, None
         with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:*") as archive:
             for member in archive.getmembers():
@@ -358,12 +359,23 @@ def inverse_dn(physical, band, mtl):
 
 
 def iter_tile_responses(fetch, tiles, workers):
-    """Keep requests queued for idle workers, yielding responses in tile order."""
+    """Fetch tiles with one HTTP session per worker, yielding in tile order."""
     tiles = iter(tiles)
-    with ThreadPoolExecutor(max_workers=workers) as executor:
+    thread_state = local()
+    session_lock = Lock()
+
+    def download(tile):
+        if not hasattr(thread_state, "session"):
+            with session_lock:
+                thread_state.session = sessions.enter_context(requests.Session())
+        return fetch(tile, thread_state.session)
+
+    # The executor exits before the stack closes sessions, including if the
+    # caller aborts while downloads are still in flight.
+    with ExitStack() as sessions, ThreadPoolExecutor(max_workers=workers) as executor:
         # At most two requests per worker are queued, in flight, or held for
         # merging. A free worker starts the next queued request immediately.
-        pending = deque((tile, executor.submit(fetch, tile))
+        pending = deque((tile, executor.submit(download, tile))
                         for tile in islice(tiles, 2 * workers))
         try:
             while pending:
@@ -371,7 +383,7 @@ def iter_tile_responses(fetch, tiles, workers):
                 yield tile, response.result()
                 next_tile = next(tiles, None)
                 if next_tile is not None:
-                    pending.append((next_tile, executor.submit(fetch, next_tile)))
+                    pending.append((next_tile, executor.submit(download, next_tile)))
         finally:
             for _, response in pending:
                 response.cancel()
@@ -482,8 +494,8 @@ def scene_on_grid(service, scene, mtl, dst_crs, dst_transform, height, width, ti
                     continue
                 yield tile, rows, cols, warp_options
 
-        def fetch(job):
-            return service.process(scene, group, crs, transform, job[0])
+        def fetch(job, session):
+            return service.process(scene, group, crs, transform, job[0], session=session)
 
         with closing(iter_tile_responses(fetch, needed_tiles(), workers)) as responses:
             for (tile, rows, cols, warp_options), (values, size) in responses:

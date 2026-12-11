@@ -93,7 +93,8 @@ is not automatically uploaded.
   the returned scene metadata. Never invert a multi-scene physical-value mosaic.
 - Read native 30 m pixels (B8: 15 m), in at most 512x512 source tiles per request.
   The batch defaults to four concurrent CDSE tile requests per scene and band
-  group. Idle workers take the next queued tile while responses are merged in
+  group. Each worker reuses its own HTTP session for tile requests and retries.
+  Idle workers take the next queued tile while responses are merged in
   source order. At most twice the worker count of tiles are kept in the queue,
   in flight, or waiting to be merged. Use `--landsat-workers 1` for serial
   requests or lower concurrency if the service throttles sustained traffic.

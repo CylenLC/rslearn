@@ -1,6 +1,9 @@
 """Regression tests for the Landsat tile read and warp pipeline."""
 
-from threading import Event
+from collections import defaultdict
+from contextlib import closing
+from threading import Barrier, Event, get_ident
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -90,7 +93,7 @@ def test_tile_queue_replenishes_before_slow_tile_and_preserves_order():
             started.append(index)
             yield index
 
-    def fetch(index):
+    def fetch(index, session):
         if index == 0:
             original_started.set()
             # Request 4 must start while 0 is still in flight. The original
@@ -106,6 +109,82 @@ def test_tile_queue_replenishes_before_slow_tile_and_preserves_order():
     assert next(responses) == (0, 0)
     assert len(started) == 2 * workers
     assert list(responses) == [(i, i * 10) for i in range(1, 20)]
+
+
+def test_tile_workers_reuse_separate_sessions_and_close_them(monkeypatch):
+    workers = 4
+    first_wave = Barrier(workers, timeout=5)
+    per_worker = defaultdict(list)
+    sessions = []
+
+    class Session:
+        def __enter__(self):
+            sessions.append(self)
+            self.closed = False
+            return self
+
+        def __exit__(self, *exc):
+            self.closed = True
+
+    def fetch(index, session):
+        if index < workers:
+            first_wave.wait()
+        assert not session.closed
+        per_worker[get_ident()].append(session)
+        return index
+
+    monkeypatch.setattr(batch.requests, "Session", Session)
+    with closing(batch.iter_tile_responses(fetch, range(20), workers)) as responses:
+        assert next(responses) == (0, 0)
+        assert next(responses) == (1, 1)
+        # Exit early to exercise generator cleanup with work queued.
+
+    assert len(per_worker) == len(sessions) == workers
+    assert all(len(set(used)) == 1 for used in per_worker.values())
+    assert {used[0] for used in per_worker.values()} == set(sessions)
+    assert any(len(used) > 1 for used in per_worker.values())
+    assert all(session.closed for session in sessions)
+
+
+def test_cdse_session_preserved_through_retry_and_oauth_refresh(monkeypatch, tmp_path):
+    service = batch.Services(tmp_path)
+    service.oauth = "old"
+    service.oauth_until = batch.time.time() + 300
+    authenticate = Mock(
+        return_value=Mock(
+            ok=True, json=lambda: {"access_token": "new", "expires_in": 300}
+        )
+    )
+    monkeypatch.setattr(batch.requests, "request", authenticate)
+    monkeypatch.setattr(batch.time, "sleep", lambda seconds: None)
+    monkeypatch.setenv("SH_CLIENT_ID", "test-client")
+    monkeypatch.setenv("SH_CLIENT_SECRET", "test-secret")
+    session = Mock()
+    success = Mock(ok=True)
+    session.request.side_effect = [
+        batch.requests.ReadTimeout("redacted"),
+        Mock(ok=False, status_code=401),
+        Mock(ok=False, status_code=503),
+        success,
+    ]
+
+    assert service.process_request({"tile": "test"}, session=session) is success
+    authenticate.assert_called_once()
+    assert [
+        call.kwargs["headers"]["Authorization"]
+        for call in session.request.call_args_list
+    ] == [
+        "Bearer old",
+        "Bearer old",
+        "Bearer new",
+        "Bearer new",
+    ]
+
+    session.request.reset_mock(side_effect=True)
+    session.request.return_value = Mock(ok=False, status_code=401)
+    with pytest.raises(batch.HTTPStatusError, match="CDSE Process API: HTTP 401"):
+        service.process_request({"tile": "test"}, session=session)
+    assert session.request.call_count == 2
 
 
 @pytest.mark.parametrize("dst_epsg", [32618, 32619])
@@ -145,7 +224,7 @@ def test_discarded_tiles_do_not_change_first_valid_mosaic(monkeypatch, dst_epsg)
     calls = []
 
     class Service:
-        def process(self, scene, bands, crs, transform, tile):
+        def process(self, scene, bands, crs, transform, tile, *, session=None):
             calls.append(tile)
             x, y = int(tile.col_off), int(tile.row_off)
             mask = np.broadcast_to(
