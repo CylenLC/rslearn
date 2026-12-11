@@ -74,7 +74,8 @@ nohup bash scripts/run_windows.sh --cleanup \
 Completion records use `done_all/*.json`, not the previous `done/*.done`; previous
 S1/S2-only completion is never mistaken for complete three-sensor output.
 Planetary Computer Sentinel-1 and Sentinel-2 resume each prepared period
-independently and read large COG windows with up to 32 workers per asset. A
+independently. They read up to two assets simultaneously, with up to eight
+workers per asset and 1024×1024 read blocks. A
 COG HTTP request has a 20-second connect timeout and a 180-second transfer
 timeout. Transfers below 1 KiB/s for 45 seconds are aborted. The worker closes
 its raster handles and retries the block once before falling back to the

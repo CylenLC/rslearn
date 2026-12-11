@@ -990,6 +990,8 @@ class Sentinel1(_ChunkedPlanetaryComputer):
     """
 
     COLLECTION_NAME = "sentinel-1-rtc"
+    READ_WORKERS = 8
+    raster_asset_workers = 2
 
     def __init__(
         self,
