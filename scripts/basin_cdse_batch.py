@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sequential S1/S2 + CDSE Landsat L1 basin materialization and OSS upload.
+"""Paired S1/S2 and sequential CDSE Landsat L1 materialization and OSS upload.
 
 Requires the rslearn environment plus requests, rasterio, numpy and filelock.
 Secrets are read only from environment variables. See basin_cdse_batch.md.
@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import time
 from collections import deque
@@ -735,6 +736,71 @@ def upload_window(root, name, prefix):
     return remote
 
 
+# Each window gets its own GDAL process. Two assets, each with four
+# block readers, give eight concurrent block readers per window.
+S1S2_MATERIALIZE = """\
+from rslearn.data_sources.planetary_computer import Sentinel1, Sentinel2
+from rslearn.main import main
+
+for source in (Sentinel1, Sentinel2):
+    source.READ_BLOCK_SIZE = 1024
+    source.READ_WORKERS = 4
+    source.raster_asset_workers = 2
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def materialize_s1s2(root, name):
+    print("Preparing S1/S2:", name, flush=True)
+    directory = root / "windows/default" / name
+    for stage in ("prepare", "materialize"):
+        launcher = [sys.executable, "-m", "rslearn.main"]
+        if stage == "materialize":
+            launcher = [sys.executable, "-c", S1S2_MATERIALIZE]
+        run([*launcher, "dataset", stage, "--root", str(root), "--window", name,
+             "--group", "default", "--enabled-layers", "sentinel1,sentinel2_l2a",
+             "--workers", "0", "--no-ignore-errors", "--retry-max-attempts", "5",
+             "--retry-backoff-seconds", "5"])
+    layers = {
+        layer["layer_name"]: layer["serialized_item_groups"]
+        for layer in json.loads((directory / "items.json").read_text())
+    }
+    for layer in ("sentinel1", "sentinel2_l2a"):
+        groups = layers.get(layer)
+        if not groups:
+            raise RuntimeError(f"{name} S1/S2 stage has no item groups: {layer}")
+        for index in range(len(groups)):
+            folder = layer if index == 0 else f"{layer}.{index}"
+            if not (directory / "layers" / folder / "completed").exists():
+                raise RuntimeError(f"{name} S1/S2 stage incomplete: {folder}")
+    print("Completed S1/S2:", name, flush=True)
+
+
+def pending_windows(root, names, args):
+    for name in dict.fromkeys(names):
+        if not name:
+            continue
+        if not re.fullmatch(r"(?:hru|basin)_[0-9]+", name):
+            raise RuntimeError("Unexpected window name")
+        directory = root / "windows/default" / name
+        if directory.is_symlink() or any(p.is_symlink() for p in directory.rglob("*")):
+            raise RuntimeError("Input contains symlinks; use independent local metadata and files")
+        done = root / "done_all" / (name + ".json")
+        if done.exists():
+            record = json.loads(done.read_text())
+            if record["oss_prefix"] != args.oss_prefix:
+                raise RuntimeError("Completed marker belongs to a different OSS destination")
+            if args.s1s2 and not record.get("s1s2"):
+                raise RuntimeError("Existing marker covers Landsat only; use a separate combined output dataset")
+            if args.cleanup and (directory / "layers").exists():
+                shutil.rmtree(directory / "layers")
+            print("Already uploaded:", name, flush=True)
+            continue
+        yield name
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -761,67 +827,40 @@ def main():
         raise RuntimeError("Use a local dataset root, not an OSS mount")
     for sub in ("done_all", "cache/landsat_cdse"):
         (root / sub).mkdir(parents=True, exist_ok=True)
-    config = json.loads((root / "config.json").read_text())
-    wanted = {"type": "raster", "band_sets": [{"bands": BANDS, "dtype": "uint16", "nodata_value": 0}]}
-    old = config["layers"].get("landsat")
-    if old and old != wanted:
-        raise RuntimeError("Existing landsat config differs. Use an isolated dataset and remove its old landsat layer config first.")
-    config["layers"]["landsat"] = wanted
-    atomic_json(root / "config.json", config)
     names = [args.window] if args.window else (root / "window_names.txt").read_text().splitlines()
     service = Services(root / "cache/landsat_cdse")
     with FileLock(str(root / "batch_all.lock"), timeout=0):
+        config = json.loads((root / "config.json").read_text())
+        wanted = {"type": "raster", "band_sets": [{"bands": BANDS, "dtype": "uint16", "nodata_value": 0}]}
+        old = config["layers"].get("landsat")
+        if old and old != wanted:
+            raise RuntimeError("Existing landsat config differs. Use an isolated dataset and remove its old landsat layer config first.")
+        config["layers"]["landsat"] = wanted
+        atomic_json(root / "config.json", config)
         if args.landsat_cache_gib:
             service.tile_cache = ProcessTileCache(
                 service.cache / "source_tiles", int(args.landsat_cache_gib * 2**30)
             )
-        for name in names:
-            if not name:
-                continue
-            if not re.fullmatch(r"(?:hru|basin)_[0-9]+", name):
-                raise RuntimeError("Unexpected window name")
-            directory = root / "windows/default" / name
-            if directory.is_symlink() or any(p.is_symlink() for p in directory.rglob("*")):
-                raise RuntimeError("Input contains symlinks; use independent local metadata and files")
-            done = root / "done_all" / (name + ".json")
-            if done.exists():
-                record = json.loads(done.read_text())
-                if record["oss_prefix"] != args.oss_prefix:
-                    raise RuntimeError("Completed marker belongs to a different OSS destination")
-                if args.s1s2 and not record.get("s1s2"):
-                    raise RuntimeError("Existing marker covers Landsat only; use a separate combined output dataset")
-                if args.cleanup and (directory / "layers").exists():
-                    shutil.rmtree(directory / "layers")
-                print("Already uploaded:", name, flush=True)
-                continue
-            print("Processing:", name, flush=True)
-            if args.s1s2:
-                for stage in ("prepare", "materialize"):
-                    run(["rslearn", "dataset", stage, "--root", str(root), "--window", name,
-                         "--group", "default", "--enabled-layers", "sentinel1,sentinel2_l2a",
-                         "--workers", "0", "--no-ignore-errors", "--retry-max-attempts", "5",
-                         "--retry-backoff-seconds", "5"])
-                layers = {
-                    layer["layer_name"]: layer["serialized_item_groups"]
-                    for layer in json.loads((directory / "items.json").read_text())
-                }
-                for layer in ("sentinel1", "sentinel2_l2a"):
-                    groups = layers.get(layer)
-                    if not groups:
-                        raise RuntimeError(f"S1/S2 stage has no item groups: {layer}")
-                    for index in range(len(groups)):
-                        folder = layer if index == 0 else f"{layer}.{index}"
-                        if not (directory / "layers" / folder / "completed").exists():
-                            raise RuntimeError(f"S1/S2 stage incomplete: {folder}")
-            materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
-            if args.oss_prefix:
-                remote = upload_window(root, name, args.oss_prefix)
-                atomic_json(done, {"protocol": PROTOCOL, "oss_prefix": args.oss_prefix,
-                                   "remote": remote, "s1s2": args.s1s2,
-                                   "upload_check": "ossutil_sync_exit_status"})
-                if args.cleanup:
-                    shutil.rmtree(directory / "layers")
-            print("Completed:", name, flush=True)
+        pending = pending_windows(root, names, args)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            while pair := list(islice(pending, 2 if args.s1s2 else 1)):
+                if args.s1s2:
+                    jobs = [executor.submit(materialize_s1s2, root, name) for name in pair]
+                    for job in jobs:
+                        job.result()
+                for name in pair:
+                    directory = root / "windows/default" / name
+                    done = root / "done_all" / (name + ".json")
+                    print("Processing:", name, flush=True)
+                    materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
+                    if args.oss_prefix:
+                        remote = upload_window(root, name, args.oss_prefix)
+                        atomic_json(done, {"protocol": PROTOCOL, "oss_prefix": args.oss_prefix,
+                                           "remote": remote, "s1s2": args.s1s2,
+                                           "upload_check": "ossutil_sync_exit_status"})
+                        if args.cleanup:
+                            shutil.rmtree(directory / "layers")
+                    print("Completed:", name, flush=True)
 
 
 if __name__ == "__main__":
