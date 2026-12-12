@@ -18,7 +18,7 @@ import sys
 import tarfile
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
 from itertools import islice
@@ -933,7 +933,22 @@ def landsat_scene_inputs(service, scenes):
                 pending.cancel()
 
 
+def prefetch_period(service, bbox, period):
+    """Resolve the next period on a separate M2M session without downloading pixels."""
+    scenes = service.scenes(bbox, period)
+    if not scenes:
+        return scenes, {}
+    product = scenes[0]["id"]
+    missing = set(BANDS) - service.cached_native_bands(product).keys()
+    return scenes, service.native_links(product, missing) if missing else {}
+
+
 def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        _materialize_periods(service, root, name, tile_size, max_scenes, workers, pool)
+
+
+def _materialize_periods(service, root, name, tile_size, max_scenes, workers, pool):
     directory = root / "windows" / "default" / name
     meta = json.loads((directory / "metadata.json").read_text())
     items_path = directory / "items.json"
@@ -951,8 +966,14 @@ def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
     bbox = transform_bounds(crs, "EPSG:4326", *rasterio.transform.array_bounds(height, width, transform))
     native_cache_bytes = getattr(service, "native_cache_bytes", None)
     report = []
+    background = Services(service.cache) if getattr(service, "native_window", False) else None
+    pending = None
+
+    def layer(i):
+        return directory / "layers" / ("landsat" if i == 0 else f"landsat.{i}")
+
     for index, period in enumerate(periods):
-        layer_dir = directory / "layers" / ("landsat" if index == 0 else f"landsat.{index}")
+        layer_dir = layer(index)
         checkpoint = layer_dir / "provenance.json"
         if (layer_dir / "completed").exists():
             saved = json.loads(checkpoint.read_text())
@@ -963,11 +984,43 @@ def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
             continue
         print(f"Materializing {name} landsat period {index+1}/{len(periods)} {period}", flush=True)
         mosaic = np.zeros((11, height, width), dtype="uint16")
-        scenes = service.scenes(bbox, period)
+        scenes = None
+        first_links = None
+        if pending is not None:
+            expected, future = pending
+            pending = None
+            if expected == index:
+                started = time.monotonic()
+                try:
+                    scenes, first_links = future.result()
+                    print(f"M2M period prefetch {name} {index+1} wait={time.monotonic()-started:.3f}s",
+                          flush=True)
+                except Exception as exc:
+                    print(f"M2M period prefetch failed: {type(exc).__name__}; retrying inline",
+                          flush=True)
+            else:
+                future.cancel()
+        if scenes is None:
+            scenes = service.scenes(bbox, period)
+
+        def start_period():
+            nonlocal pending
+            if background is None or pending is not None:
+                return
+            for j in range(index + 1, len(periods)):
+                if not (layer(j) / "completed").exists():
+                    pending = j, pool.submit(prefetch_period, background, bbox, periods[j])
+                    break
+
         used = []
         covered = None
         with closing(landsat_scene_inputs(service, scenes[:max_scenes])) as inputs:
-            for scene, prefetched, start_prefetch in inputs:
+            for position, (scene, prefetched, start_prefetch) in enumerate(inputs):
+                if position == 0 and first_links:
+                    prefetched = Future()
+                    prefetched.set_result(first_links)
+                if background is not None and position + 1 == len(scenes[:max_scenes]):
+                    start_prefetch = start_period
                 if native_cache_bytes is not None:
                     if getattr(service, "native_window", False):
                         array = native_window_on_grid(
@@ -993,6 +1046,8 @@ def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
         coverage = float((mosaic > 0).all(axis=0).mean())
         if coverage == 0:
             raise RuntimeError(f"No valid Landsat data for {name} period {period}; input retained")
+        # If coverage completed early, the same-period executor has now drained.
+        start_period()
         # Partial coverage is recorded; never claim an all-valid period.
         p = {"protocol": PROTOCOL, "period": period, "scenes": used,
              "valid_fraction": coverage, "candidate_count": len(scenes),

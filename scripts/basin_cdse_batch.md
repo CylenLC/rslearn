@@ -30,7 +30,10 @@ M2M mode requires `M2M_USERNAME` and `M2M_TOKEN` in the server's `.env`.
 It uses CDSE STAC for scene selection and USGS M2M for original Level-1 DN.
 Window mode reads cached full bands locally and requests signed links only for
 missing bands, with up to four concurrent reads and B8 first in the queue.
-It prefetches links for at most one next scene within the current period.
+It prefetches links for at most one next scene. On the last candidate it
+starts selecting the next unfinished period and requesting its first scene's
+missing links. If the mosaic fills early, this starts after in-period work
+drains. Failed speculative requests are retried in the foreground.
 Later scenes on the same CRS read only the bounding rectangle of remaining
 gaps. Cross-CRS warps and whole-band fallback retain the full target grid.
 The logged target_fraction is the candidate rectangle area, not transfer size.

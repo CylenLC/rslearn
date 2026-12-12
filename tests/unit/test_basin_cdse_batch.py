@@ -547,3 +547,59 @@ def test_gap_empty_and_full_extent():
     assert batch.gap_slices(covered) is None
     covered[0, 0] = covered[-1, -1] = False
     assert batch.gap_slices(covered) == (slice(0, 5), slice(0, 7))
+
+
+@pytest.mark.parametrize("case", ["normal", "failure", "early", "cached"])
+def test_cross_period_links(tmp_path, monkeypatch, case):
+    directory = tmp_path / "windows/default/test"
+    done = directory / "layers/landsat.1"
+    done.mkdir(parents=True)
+    periods = [[str(i), str(i+1)] for i in range(3)]
+    batch.atomic_json(directory / "metadata.json", {
+        "bounds": [50000, -450000, 50003, -449997],
+        "projection": {"crs": "EPSG:32618", "x_resolution": 10, "y_resolution": -10}})
+    batch.atomic_json(directory / "items.json", [
+        {"layer_name": "sentinel2_l2a", "group_time_ranges": periods}])
+    batch.atomic_json(done / "provenance.json", {
+        "protocol": batch.PROTOCOL, "period": periods[1], "scenes": []})
+    (done / "completed").touch()
+    svc = Mock(native_window=True, native_cache_bytes=1, cache=tmp_path)
+    bg = Mock()
+    monkeypatch.setattr(batch, "Services", lambda cache: bg)
+    svc.cached_native_bands.return_value = {}
+    bg.cached_native_bands.return_value = {"B8": "local"} if case == "cached" else {}
+    svc.scenes.side_effect = lambda bbox, period: (
+        [{"id": "0"}, {"id": "unused"}] if case == "early" and period == periods[0]
+        else [{"id": period[0]}])
+    bg.scenes.side_effect = svc.scenes.side_effect
+    ready = Event()
+
+    def links(product, missing):
+        if product == "2":
+            ready.set()
+            if case == "failure":
+                raise RuntimeError("temporary")
+        return dict.fromkeys(missing, product)
+
+    bg.native_links.side_effect = links
+    seen = []
+
+    def read(service, product, crs, tr, h, w, *, prefetched, start_prefetch, covered):
+        seen.append(product)
+        start_prefetch()
+        if product == "0" and case != "early":
+            assert ready.wait(3)
+        if product == "2":
+            if case == "failure":
+                assert prefetched is None
+            else:
+                assert prefetched.result() == dict.fromkeys(
+                    set(batch.BANDS) - bg.cached_native_bands.return_value.keys(), "2")
+        return np.ones((11, h, w), dtype="uint16")
+
+    monkeypatch.setattr(batch, "native_window_on_grid", read)
+    batch.materialize_landsat(svc, tmp_path, "test", 512, 10, 4)
+    assert seen == ["0", "2"]
+    assert bg.scenes.call_count == 1
+    assert bg.scenes.call_args.args[1] == periods[2]
+    assert svc.scenes.call_count == (2 if case == "failure" else 1)
