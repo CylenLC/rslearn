@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired S1/S2 and sequential CDSE Landsat L1 materialization and OSS upload.
+"""Pipelined S1/S2 and sequential CDSE Landsat L1 materialization and OSS upload.
 
 Requires the rslearn environment plus requests, rasterio, numpy and filelock.
 Secrets are read only from environment variables. See basin_cdse_batch.md.
@@ -801,6 +801,24 @@ def pending_windows(root, names, args):
         yield name
 
 
+def windows_ready_for_landsat(root, pending, include_s1s2):
+    if not include_s1s2:
+        yield from pending
+        return
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        jobs = deque(
+            (name, executor.submit(materialize_s1s2, root, name))
+            for name in islice(pending, 2)
+        )
+        # Keep at most two windows ahead of the current Landsat/upload stage.
+        while jobs:
+            name, job = jobs.popleft()
+            job.result()
+            if (next_name := next(pending, None)) is not None:
+                jobs.append((next_name, executor.submit(materialize_s1s2, root, next_name)))
+            yield name
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -842,25 +860,20 @@ def main():
                 service.cache / "source_tiles", int(args.landsat_cache_gib * 2**30)
             )
         pending = pending_windows(root, names, args)
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            while pair := list(islice(pending, 2 if args.s1s2 else 1)):
-                if args.s1s2:
-                    jobs = [executor.submit(materialize_s1s2, root, name) for name in pair]
-                    for job in jobs:
-                        job.result()
-                for name in pair:
-                    directory = root / "windows/default" / name
-                    done = root / "done_all" / (name + ".json")
-                    print("Processing:", name, flush=True)
-                    materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
-                    if args.oss_prefix:
-                        remote = upload_window(root, name, args.oss_prefix)
-                        atomic_json(done, {"protocol": PROTOCOL, "oss_prefix": args.oss_prefix,
-                                           "remote": remote, "s1s2": args.s1s2,
-                                           "upload_check": "ossutil_sync_exit_status"})
-                        if args.cleanup:
-                            shutil.rmtree(directory / "layers")
-                    print("Completed:", name, flush=True)
+        with closing(windows_ready_for_landsat(root, pending, args.s1s2)) as ready:
+            for name in ready:
+                directory = root / "windows/default" / name
+                done = root / "done_all" / (name + ".json")
+                print("Processing:", name, flush=True)
+                materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
+                if args.oss_prefix:
+                    remote = upload_window(root, name, args.oss_prefix)
+                    atomic_json(done, {"protocol": PROTOCOL, "oss_prefix": args.oss_prefix,
+                                       "remote": remote, "s1s2": args.s1s2,
+                                       "upload_check": "ossutil_sync_exit_status"})
+                    if args.cleanup:
+                        shutil.rmtree(directory / "layers")
+                print("Completed:", name, flush=True)
 
 
 if __name__ == "__main__":

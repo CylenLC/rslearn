@@ -301,7 +301,7 @@ def test_discarded_tiles_do_not_change_first_valid_mosaic(monkeypatch, dst_epsg)
     np.testing.assert_array_equal(actual, expected)
 
 
-def test_batch_pairs_pending_windows_before_serial_landsat(tmp_path, monkeypatch):
+def test_batch_overlaps_s1s2_with_serial_landsat_and_upload(tmp_path, monkeypatch):
     names = ["hru_1", "hru_2", "hru_3", "hru_4"]
     prefix = "oss://test/basins"
     (tmp_path / "config.json").write_text('{"layers": {}}')
@@ -311,22 +311,38 @@ def test_batch_pairs_pending_windows_before_serial_landsat(tmp_path, monkeypatch
         tmp_path / "done_all/hru_2.json", {"oss_prefix": prefix, "s1s2": True}
     )
     pair_started = Barrier(2, timeout=5)
+    first_uploaded = Event()
+    refill_started = Event()
     ready = set()
     landsat = []
+    uploads = []
 
     def s1s2(root, name):
         if name in ("hru_1", "hru_3"):
             pair_started.wait()
+        if name == "hru_4":
+            refill_started.set()
+            assert first_uploaded.wait(timeout=5)
         ready.add(name)
 
-    def process_landsat(service, root, name, *args):
-        expected = {"hru_1", "hru_3"} if name != "hru_4" else {"hru_4"}
-        assert expected <= ready
+    def process_landsat(service, root, name, tile_size, max_scenes, workers):
+        assert name in ready
+        assert workers == 4
+        if name == "hru_1":
+            assert refill_started.wait(timeout=5)
         landsat.append(name)
+
+    def upload(root, name, prefix):
+        assert landsat[-1] == name
+        if name == "hru_1":
+            assert "hru_4" not in ready
+            first_uploaded.set()
+        uploads.append(name)
+        return prefix
 
     monkeypatch.setattr(batch, "materialize_s1s2", s1s2)
     monkeypatch.setattr(batch, "materialize_landsat", process_landsat)
-    monkeypatch.setattr(batch, "upload_window", lambda root, name, prefix: prefix)
+    monkeypatch.setattr(batch, "upload_window", upload)
     monkeypatch.setattr(
         batch.sys, "argv",
         ["batch", "--root", str(tmp_path), "--s1s2", "--oss-prefix", prefix,
@@ -335,5 +351,5 @@ def test_batch_pairs_pending_windows_before_serial_landsat(tmp_path, monkeypatch
     batch.main()
 
     assert ready == {"hru_1", "hru_3", "hru_4"}
-    assert landsat == ["hru_1", "hru_3", "hru_4"]
+    assert landsat == uploads == ["hru_1", "hru_3", "hru_4"]
     assert len(list((tmp_path / "done_all").glob("*.json"))) == 4
