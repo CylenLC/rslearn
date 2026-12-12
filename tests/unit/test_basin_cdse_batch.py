@@ -499,3 +499,51 @@ def test_native_options_reused_and_refreshed(tmp_path, monkeypatch):
     assert service.search_product.call_count == 2
     cached = next(tmp_path.rglob("PRODUCT.json")).read_text()
     assert "fresh" in cached and "signed-" not in cached
+
+
+@pytest.mark.parametrize("zone", [32618, 32619])
+@pytest.mark.parametrize("edge", [False, True])
+def test_native_gap_matches_full_mosaic(tmp_path, zone, edge):
+    import rasterio
+
+    src = CRS.from_epsg(32618)
+    dst = CRS.from_epsg(zone)
+    sx, sy = (v[0] for v in transform("EPSG:4326", src, [-72], [43]))
+    dx, dy = (v[0] for v in transform("EPSG:4326", dst, [-72], [43]))
+    grid = Affine(10, 0, int(dx) - 600, 0, -10, int(dy) + 500)
+    paths = {}
+    for band in batch.BANDS:
+        res = 15 if band == "B8" else 30
+        paths[band] = tmp_path / f"{band}.tif"
+        tr = Affine(res, 0, int(sx) - res * 64, 0, -res, int(sy) + res * 64)
+        with rasterio.open(paths[band], "w", driver="GTiff", count=1, width=128,
+                           height=128, dtype="uint16", crs=src, transform=tr) as f:
+            f.write(np.arange(128**2, dtype="uint16").reshape(128, 128), 1)
+    svc = Mock(cached_native_bands=Mock(return_value=paths))
+    args = (svc, "scene", dst, grid, 101, 123)
+    full = batch.native_window_on_grid(*args)
+    covered = np.ones((101, 123), dtype=bool)
+    if edge:
+        covered[-1, -1] = False
+    else:
+        covered[9:64, 21:31] = False
+        covered[60:63, 30:99] = False
+    cropped = batch.native_window_on_grid(*args, covered=covered)
+    if zone == 32618:
+        assert not cropped[:, 0, :].any()
+    else:
+        np.testing.assert_array_equal(cropped, full)
+    expected = np.broadcast_to(covered, full.shape).astype("uint16")
+    actual = expected.copy()
+    assert batch.first_valid_mosaic(expected, full) == (~covered).sum()
+    batch.first_valid_mosaic(actual, cropped)
+    np.testing.assert_array_equal(actual, expected)
+    svc.native_bands.assert_not_called()
+    svc.native_links.assert_not_called()
+
+
+def test_gap_empty_and_full_extent():
+    covered = np.ones((5, 7), dtype=bool)
+    assert batch.gap_slices(covered) is None
+    covered[0, 0] = covered[-1, -1] = False
+    assert batch.gap_slices(covered) == (slice(0, 5), slice(0, 7))

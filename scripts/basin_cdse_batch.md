@@ -31,6 +31,9 @@ It uses CDSE STAC for scene selection and USGS M2M for original Level-1 DN.
 Window mode reads cached full bands locally and requests signed links only for
 missing bands, with up to four concurrent reads and B8 first in the queue.
 It prefetches links for at most one next scene within the current period.
+Later scenes on the same CRS read only the bounding rectangle of remaining
+gaps. Cross-CRS warps and whole-band fallback retain the full target grid.
+The logged target_fraction is the candidate rectangle area, not transfer size.
 Landsat window reads use a 256 KiB base HTTP Range size. The M2M product and
 band option IDs are cached under `cache/landsat_cdse/m2m_options/`. Each read
 still obtains fresh signed links. A rejected cached ID triggers an option refresh.

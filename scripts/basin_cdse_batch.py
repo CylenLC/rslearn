@@ -825,19 +825,41 @@ def native_scene_on_grid(paths, crs, transform, height, width):
     return result
 
 
-def warp_native_band(path, dest, crs, transform):
+def gap_slices(covered):
+    """Bounding rectangle of pixels still missing a complete eleven-band DN."""
+    rows = np.flatnonzero(~covered.all(axis=1))
+    if not rows.size:
+        return None
+    cols = np.flatnonzero(~covered.all(axis=0))
+    return slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1)
+
+
+def warp_native_band(path, dest, crs, transform, *, gap=None):
     with rasterio.open(path) as src:
         if src.count != 1 or src.dtypes != ("uint16",) or src.crs is None:
             raise RuntimeError("Unexpected native Landsat band layout")
+        # Keep the original GDAL approximation grid across UTM zones.
+        if gap is not None and src.crs == crs:
+            rows, cols = gap
+            transform = transform * Affine.translation(int(cols.start), int(rows.start))
+            dest = dest[rows, cols]
         reproject(rasterio.band(src, 1), dest, src_nodata=0, dst_nodata=0,
                   dst_crs=crs, dst_transform=transform, resampling=Resampling.nearest)
 
 
 def native_window_on_grid(service, product, crs, transform, height, width, *,
-                          prefetched=None, start_prefetch=None):
+                          prefetched=None, start_prefetch=None, covered=None):
     """Try remote native DN reads, refreshing a rejected batch of URLs once."""
     grid = (crs, transform, height, width)
     started = time.monotonic()
+    gap = None
+    if covered is not None:
+        gap = gap_slices(covered)
+        if gap is None:
+            return np.zeros((len(BANDS), height, width), dtype="uint16")
+        rows, cols = gap
+        area = (rows.stop - rows.start) * (cols.stop - cols.start)
+        print(f"M2M gap {product} target_fraction={area / (height * width):.6f}", flush=True)
     cached = service.cached_native_bands(product)
     if cached:
         os.utime(next(iter(cached.values())).parent, None)
@@ -863,7 +885,11 @@ def native_window_on_grid(service, product, crs, transform, height, width, *,
                                   GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
                                   GDAL_HTTP_CONNECTTIMEOUT="15", GDAL_HTTP_TIMEOUT="45",
                                   GDAL_HTTP_LOW_SPEED_LIMIT="1024", GDAL_HTTP_LOW_SPEED_TIME="25"):
-                    warp_native_band(paths[band], result[BANDS.index(band)], crs, transform)
+                    dest = result[BANDS.index(band)]
+                    if gap is None:
+                        warp_native_band(paths[band], dest, crs, transform)
+                    else:
+                        warp_native_band(paths[band], dest, crs, transform, gap=gap)
 
             with ThreadPoolExecutor(max_workers=4) as pool:
                 order = ["B8", *(band for band in BANDS if band != "B8")]
@@ -946,7 +972,7 @@ def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
                     if getattr(service, "native_window", False):
                         array = native_window_on_grid(
                             service, scene["id"], crs, transform, height, width,
-                            prefetched=prefetched, start_prefetch=start_prefetch,
+                            prefetched=prefetched, start_prefetch=start_prefetch, covered=covered,
                         )
                     else:
                         paths = service.native_bands(scene["id"], native_cache_bytes)
