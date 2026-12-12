@@ -31,6 +31,9 @@ It uses CDSE STAC for scene selection and USGS M2M for original Level-1 DN.
 Window mode reads cached full bands locally and requests signed links only for
 missing bands, with up to four concurrent reads and B8 first in the queue.
 It prefetches links for at most one next scene within the current period.
+Landsat window reads use a 256 KiB base HTTP Range size. The M2M product and
+band option IDs are cached under `cache/landsat_cdse/m2m_options/`. Each read
+still obtains fresh signed links. A rejected cached ID triggers an option refresh.
 After a failed window read it requests fresh links and retries once. If that
 fails, the full-band path uses up to two concurrent downloads and caches them
 under `cache/landsat_cdse/m2m_scenes/`. The cache budget is applied during
@@ -42,6 +45,9 @@ allows Landsat to be added to the existing OSS window without redoing S1/S2.
 Existing local Landsat periods marked `completed` are reused, including any
 already completed with the CDSE route. The batch records success after upload
 and then deletes local materialized layers when `--cleanup` is supplied.
+Lines prefixed with `BATCH_STAGE` record preparation, materialization, waiting,
+upload, and cleanup timings. `wait_s1s2` measures the time the main pipeline
+actually waits for Sentinel work already scheduled in the background.
 
 ## Fresh dataset
 
@@ -116,8 +122,12 @@ Completion records use `done_all/*.json`, not the previous `done/*.done`; previo
 S1/S2-only completion is never mistaken for complete three-sensor output.
 Planetary Computer Sentinel-1 and Sentinel-2 resume each prepared period
 independently. The batch rolls up to two windows concurrently. Each window reads up to two
-assets simultaneously, with four workers per asset and 1024×1024 read blocks. A
-COG HTTP request has a 20-second connect timeout and a 180-second transfer
+assets simultaneously, with four workers per asset and 1024×1024 read blocks.
+Sentinel reads use a 16 KiB base HTTP Range size. During S2 first-valid
+compositing, blocks fully covered by valid pixels in every output band are
+omitted from later scenes. The destination grid and scene order are preserved.
+
+A COG HTTP request has a 20-second connect timeout and a 180-second transfer
 timeout. Transfers below 1 KiB/s for 45 seconds are aborted. The worker closes
 its raster handles and retries the block once before falling back to the
 period-level retry. A

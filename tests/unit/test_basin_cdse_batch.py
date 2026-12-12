@@ -471,3 +471,31 @@ def test_window_requests_only_uncached_bands(tmp_path, monkeypatch, cached_names
         request.assert_called_once_with("scene", missing)
     else:
         request.assert_not_called()
+
+
+def test_native_options_reused_and_refreshed(tmp_path, monkeypatch):
+    service = batch.Services(tmp_path)
+    monkeypatch.setattr(service, "search_product", Mock(return_value={"entityId": "scene"}))
+    ids = iter(["stale", "fresh"])
+
+    def api(endpoint, payload):
+        if endpoint == "download-options":
+            return [{"secondaryDownloads": [
+                {"displayId": "PRODUCT_B8.TIF", "entityId": "band", "id": next(ids)}
+            ]}]
+        if api.reject and payload["downloads"][0]["productId"] == "stale":
+            raise batch.M2MError(endpoint, "INVALID_PRODUCT", "invalid product")
+        return {"availableDownloads": [{"entityId": "band", "url": api.url}]}
+
+    api.reject = False
+    api.url = "signed-first"
+    monkeypatch.setattr(service, "api", api)
+    assert service.native_links("PRODUCT", {"B8"}) == {"B8": "signed-first"}
+    api.url = "signed-second"
+    assert service.native_links("PRODUCT", {"B8"}) == {"B8": "signed-second"}
+    assert service.search_product.call_count == 1
+    api.reject = True
+    assert service.native_links("PRODUCT", {"B8"}) == {"B8": "signed-second"}
+    assert service.search_product.call_count == 2
+    cached = next(tmp_path.rglob("PRODUCT.json")).read_text()
+    assert "fresh" in cached and "signed-" not in cached

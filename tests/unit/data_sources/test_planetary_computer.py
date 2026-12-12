@@ -397,3 +397,32 @@ def test_sentinel1_chunked_read_recovers_expired_block(
     assert sorted(blocks) == sorted(
         [(0, 0), (4, 0), (4, 0), (8, 0), (0, 4), (4, 4), (8, 4)]
     )
+
+
+def test_sentinel2_skips_filled_output_block(tmp_path, monkeypatch):
+    path = tmp_path / "band.tif"
+    projection = Projection(WGS84_PROJECTION.crs, 0.01, -0.01)
+    pixels = np.arange(1, 33, dtype=np.uint16).reshape(4, 8)
+    with rasterio.open(
+        path, "w", driver="GTiff", width=8, height=4, count=1, dtype="uint16",
+        crs=projection.crs, transform=affine.Affine(0.01, 0, 0, 0, -0.01, 0),
+        nodata=0,
+    ) as dst:
+        dst.write(pixels, 1)
+
+    source = Sentinel2(assets=["B02"])
+    source.READ_BLOCK_SIZE = 4
+    monkeypatch.setattr(source, "get_asset_url", lambda *_: str(path))
+    from shapely.geometry import box
+
+    item = SourceItem("scene", STGeometry(projection, box(0, 0, 8, 4), None), {}, {})
+    filled = np.zeros((4, 8), dtype=bool)
+    filled[:, :4] = True
+    actual = source.read_raster_with_filled_mask(
+        "sentinel2", item, ["B02"], projection, (0, 0, 8, 4),
+        Resampling.nearest, filled,
+    )
+    np.testing.assert_array_equal(actual.array[0, 0, :, 4:], pixels[:, 4:])
+    assert not actual.array[0, 0, :, :4].any()
+    unmasked = source.read_raster("sentinel2", item, ["B02"], projection, (0, 0, 8, 4))
+    np.testing.assert_array_equal(unmasked.array[0, 0], pixels)

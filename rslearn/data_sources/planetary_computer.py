@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from time import monotonic
@@ -318,6 +319,11 @@ class PlanetaryComputer(DirectMaterializeDataSource[SourceItem], StacDataSource)
                 )
 
 
+_filled_read_mask: ContextVar[npt.NDArray[np.bool_] | None] = ContextVar(
+    "filled_read_mask", default=None
+)
+
+
 class _ChunkedPlanetaryComputer(PlanetaryComputer):
     """Read COG assets in parallel on one destination grid with SAS renewal."""
 
@@ -390,6 +396,16 @@ class _ChunkedPlanetaryComputer(PlanetaryComputer):
             for y in range(0, height, block_size)
             for x in range(0, width, block_size)
         ]
+        filled = _filled_read_mask.get()
+        if filled is not None:
+            remaining = []
+            for block in blocks:
+                x, y = int(block.col_off), int(block.row_off)
+                if not filled[y:y + int(block.height), x:x + int(block.width)].all():
+                    remaining.append(block)
+            # One block establishes the real source dtype and nodata, even when
+            # every output pixel is already covered.
+            blocks = remaining or blocks[:1]
         workers = min(self.READ_WORKERS, len(blocks))
         url_lock = Lock()
         output_lock = Lock()
@@ -473,7 +489,8 @@ class _ChunkedPlanetaryComputer(PlanetaryComputer):
                         ) from None
                     with output_lock:
                         if result is None:
-                            result = np.empty(
+                            allocate = np.zeros if filled is not None else np.empty
+                            result = allocate(
                                 (pixels.shape[0], height, width), dtype=pixels.dtype
                             )
                             nodata = src_nodata
@@ -516,6 +533,16 @@ class Sentinel2(_ChunkedPlanetaryComputer):
     COLLECTION_NAME = "sentinel-2-l2a"
     READ_WORKERS = 8
     raster_asset_workers = 2
+
+    def read_raster_with_filled_mask(
+        self, layer_name, item, bands, projection, bounds, resampling, filled
+    ) -> RasterArray:
+        """Skip blocks whose output is already covered by an earlier scene."""
+        token = _filled_read_mask.set(filled)
+        try:
+            return self.read_raster(layer_name, item, bands, projection, bounds, resampling)
+        finally:
+            _filled_read_mask.reset(token)
 
     BANDS = {
         "B01": ["B01"],

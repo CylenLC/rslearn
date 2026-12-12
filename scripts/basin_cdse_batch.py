@@ -19,7 +19,7 @@ import tarfile
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
 from itertools import islice
 from pathlib import Path
@@ -109,6 +109,11 @@ class M2MError(RuntimeError):
             r"(?:invalid|unknown|not found|does not exist|unrecognized|not valid)",
             f"{code} {message}", re.I,
         )) and bool(re.search(r"filter|metadata field", f"{code} {message}", re.I))
+        detail = f"{code} {message}"
+        self.invalid_option = bool(
+            re.search(r"invalid|unknown|not found|does not exist|not valid", detail, re.I)
+            and re.search(r"product|entity|download option", detail, re.I)
+        )
         safe_code = code if re.fullmatch(r"[A-Z0-9_]{1,64}", str(code)) else "UNKNOWN"
         super().__init__(f"M2M {endpoint}: {safe_code}")
 
@@ -287,18 +292,51 @@ class Services:
             raise RuntimeError(f"No unique M2M match for {product}")
         return found[0]
 
-    def native_links(self, product, missing):
+    def native_options(self, product, missing, *, rejected=None):
         dataset = "landsat_ot_c2_l1"
-        found = self.search_product(dataset, product)
-        options = self.api("download-options", {
-            "datasetName": dataset, "entityIds": [found["entityId"]],
-        })
-        entries = {entry["displayId"].upper(): entry for option in options
-                   for entry in option.get("secondaryDownloads") or []}
-        downloads = {entries[f"{product}_{band}.TIF"]["entityId"]: band for band in missing}
+        path = self.cache / "m2m_options" / dataset / f"{product}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(path) + ".lock"):
+            try:
+                cached = json.loads(path.read_text())["bands"]
+                if (cached != rejected and missing <= cached.keys()
+                        and all(isinstance(cached[band], dict)
+                                and cached[band].get("entityId")
+                                and cached[band].get("productId") for band in missing)):
+                    print(f"M2M options cache hit {product}", flush=True)
+                    return cached, True
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+            found = self.search_product(dataset, product)
+            options = self.api("download-options", {
+                "datasetName": dataset, "entityIds": [found["entityId"]],
+            })
+            names = {f"{product}_{band}.TIF": band for band in BANDS}
+            bands = {
+                names[name]: {"entityId": entry["entityId"], "productId": entry["id"]}
+                for option in options for entry in option.get("secondaryDownloads") or []
+                if (name := entry["displayId"].upper()) in names
+            }
+            if not missing <= bands.keys():
+                raise RuntimeError(f"M2M download options missing for {product}: {sorted(missing - bands.keys())}")
+            atomic_json(path, {"entityId": found["entityId"], "bands": bands})
+            return bands, False
+
+    def native_links(self, product, missing):
+        options, hit = self.native_options(product, missing)
+        try:
+            return self.request_native_links(product, missing, options)
+        except M2MError as exc:
+            if not hit or not exc.invalid_option:
+                raise
+            print(f"M2M options cache refresh {product}: {exc}", flush=True)
+            options, _ = self.native_options(product, missing, rejected=options)
+            return self.request_native_links(product, missing, options)
+
+    def request_native_links(self, product, missing, options):
+        downloads = {options[band]["entityId"]: band for band in missing}
         label = uuid4().hex
-        request = [{"entityId": entity, "productId": entries[f"{product}_{band}.TIF"]["id"]}
-                   for entity, band in downloads.items()]
+        request = [options[band] for band in sorted(missing)]
         started = time.monotonic()
         result = self.api("download-request", {"label": label, "downloads": request})
         ready = {}
@@ -820,7 +858,9 @@ def native_window_on_grid(service, product, crs, transform, height, width, *,
             result = np.zeros((len(BANDS), height, width), dtype="uint16")
 
             def read(band):
-                with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+                with rasterio.Env(CPL_VSIL_CURL_CHUNK_SIZE=str(256 * 1024),
+                                  CPL_VSIL_CURL_CACHE_SIZE=str(32 * 1024**2),
+                                  GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
                                   GDAL_HTTP_CONNECTTIMEOUT="15", GDAL_HTTP_TIMEOUT="45",
                                   GDAL_HTTP_LOW_SPEED_LIMIT="1024", GDAL_HTTP_LOW_SPEED_TIME="25"):
                     warp_native_band(paths[band], result[BANDS.index(band)], crs, transform)
@@ -987,6 +1027,28 @@ if __name__ == "__main__":
 """
 
 
+@contextmanager
+def stage_timing(name, stage):
+    started = time.time()
+    tick = time.monotonic()
+    status = "ok"
+    print("BATCH_STAGE " + json.dumps({
+        "pid": os.getpid(), "window": name, "stage": stage,
+        "event": "start", "unix_time": started,
+    }), flush=True)
+    try:
+        yield
+    except BaseException:
+        status = "failed"
+        raise
+    finally:
+        print("BATCH_STAGE " + json.dumps({
+            "pid": os.getpid(), "window": name, "stage": stage,
+            "event": "end", "unix_time": time.time(),
+            "seconds": round(time.monotonic() - tick, 3), "status": status,
+        }), flush=True)
+
+
 def materialize_s1s2(root, name):
     uploaded = root / "done_s1s2" / (name + ".json")
     if uploaded.exists():
@@ -998,10 +1060,11 @@ def materialize_s1s2(root, name):
         launcher = [sys.executable, "-m", "rslearn.main"]
         if stage == "materialize":
             launcher = [sys.executable, "-c", S1S2_MATERIALIZE]
-        run([*launcher, "dataset", stage, "--root", str(root), "--window", name,
-             "--group", "default", "--enabled-layers", "sentinel1,sentinel2_l2a",
-             "--workers", "0", "--no-ignore-errors", "--retry-max-attempts", "5",
-             "--retry-backoff-seconds", "5"])
+        with stage_timing(name, f"s1s2_{stage}"):
+            run([*launcher, "dataset", stage, "--root", str(root), "--window", name,
+                 "--group", "default", "--enabled-layers", "sentinel1,sentinel2_l2a",
+                 "--workers", "0", "--no-ignore-errors", "--retry-max-attempts", "5",
+                 "--retry-backoff-seconds", "5"])
     layers = {
         layer["layer_name"]: layer["serialized_item_groups"]
         for layer in json.loads((directory / "items.json").read_text())
@@ -1057,7 +1120,8 @@ def windows_ready_for_landsat(root, pending, include_s1s2):
         # Keep at most two windows ahead of the current Landsat/upload stage.
         while jobs:
             name, job = jobs.popleft()
-            job.result()
+            with stage_timing(name, "wait_s1s2"):
+                job.result()
             if (next_name := next(pending, None)) is not None:
                 jobs.append((next_name, executor.submit(materialize_s1s2, root, next_name)))
             yield name
@@ -1116,18 +1180,21 @@ def main():
                 directory = root / "windows/default" / name
                 done = root / "done_all" / (name + ".json")
                 print("Processing:", name, flush=True)
-                materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
+                with stage_timing(name, "landsat"):
+                    materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
                 if args.oss_prefix:
-                    remote = upload_window(root, name, args.oss_prefix)
+                    with stage_timing(name, "oss_upload"):
+                        remote = upload_window(root, name, args.oss_prefix)
                     atomic_json(done, {"protocol": PROTOCOL, "oss_prefix": args.oss_prefix,
                                        "remote": remote, "s1s2": args.s1s2,
                                        "upload_check": "ossutil_sync_exit_status"})
                     if args.cleanup:
-                        shutil.rmtree(directory / "layers")
-                        if args.landsat_m2m and not args.landsat_cache_gib:
-                            cache = service.cache / "m2m_scenes"
-                            if cache.exists():
-                                shutil.rmtree(cache)
+                        with stage_timing(name, "cleanup"):
+                            shutil.rmtree(directory / "layers")
+                            if args.landsat_m2m and not args.landsat_cache_gib:
+                                cache = service.cache / "m2m_scenes"
+                                if cache.exists():
+                                    shutil.rmtree(cache)
                 print("Completed:", name, flush=True)
 
 

@@ -105,6 +105,28 @@ def read_raster_window_from_tiles(
     if not needed:
         return dst
 
+    masked_read = getattr(tile_store.tile_store, "read_raster_with_filled_mask", None)
+    filled = None
+    if (callable(masked_read) and dst is not None and nodata_val is not None
+            and dst.array.shape[1] == 1):
+        # Snapshot before the asset workers start. Require every band to be
+        # valid so omitted pixels cannot affect the first-valid merge.
+        filled = ~nodata_eq(dst.array[0, 0], nodata_val)
+        for band in dst.array[1:, 0]:
+            filled &= ~nodata_eq(band, nodata_val)
+
+    def read_asset(src_bands, intersection):
+        if filled is not None:
+            x, y, end_x, end_y = intersection
+            return masked_read(
+                tile_store.layer_name, item, src_bands, projection, intersection,
+                resampling, filled[y - bounds[1]:end_y - bounds[1],
+                                   x - bounds[0]:end_x - bounds[0]],
+            )
+        return tile_store.read_raster(
+            item, src_bands, projection, intersection, resampling=resampling
+        )
+
     def jobs():
         for src_bands, src_indexes, dst_indexes in needed:
             src_bounds = tile_store.get_raster_bounds(item, src_bands, projection)
@@ -126,9 +148,7 @@ def read_raster_window_from_tiles(
                     src_indexes,
                     dst_indexes,
                     intersection,
-                    tile_store.read_raster(
-                        item, src_bands, projection, intersection, resampling=resampling
-                    ),
+                    read_asset(src_bands, intersection),
                 )
             return
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
@@ -137,12 +157,7 @@ def read_raster_window_from_tiles(
             def submit(job):
                 src_bands, src_indexes, dst_indexes, intersection = job
                 future = executor.submit(
-                    tile_store.read_raster,
-                    item,
-                    src_bands,
-                    projection,
-                    intersection,
-                    resampling=resampling,
+                    read_asset, src_bands, intersection,
                 )
                 return src_indexes, dst_indexes, intersection, future
 
