@@ -26,10 +26,12 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock, local
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import numpy as np
 import rasterio
 import requests
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 from affine import Affine
 from filelock import FileLock
 from rasterio.warp import Resampling, reproject, transform as transform_points, transform_bounds
@@ -284,6 +286,131 @@ class Services:
         if len(found) != 1:
             raise RuntimeError(f"No unique M2M match for {product}")
         return found[0]
+
+    def native_links(self, product, missing):
+        dataset = "landsat_ot_c2_l1"
+        found = self.search_product(dataset, product)
+        options = self.api("download-options", {
+            "datasetName": dataset, "entityIds": [found["entityId"]],
+        })
+        entries = {entry["displayId"].upper(): entry for option in options
+                   for entry in option.get("secondaryDownloads") or []}
+        downloads = {entries[f"{product}_{band}.TIF"]["entityId"]: band for band in missing}
+        label = uuid4().hex
+        request = [{"entityId": entity, "productId": entries[f"{product}_{band}.TIF"]["id"]}
+                   for entity, band in downloads.items()]
+        started = time.monotonic()
+        result = self.api("download-request", {"label": label, "downloads": request})
+        ready = {}
+
+        def collect(items):
+            for item in items:
+                if item.get("url") and item.get("entityId") in downloads:
+                    ready[downloads[item["entityId"]]] = item["url"]
+
+        collect(result.get("availableDownloads") or [])
+        for _ in range(30):
+            if len(ready) == len(missing):
+                break
+            time.sleep(5)
+            result = self.api("download-retrieve", {"label": label})
+            for key in ("available", "requested"):
+                collect(result.get(key) or [])
+        if ready.keys() != missing:
+            raise RuntimeError(f"M2M links missing for {product}: {sorted(missing - ready.keys())}")
+        print(f"M2M links {product}: {len(ready)} bands in {time.monotonic()-started:.1f}s",
+              flush=True)
+
+        return ready
+
+    def cached_native_bands(self, product):
+        directory = self.cache / "m2m_scenes" / product
+        paths = {band: directory / f"{band}.tif" for band in BANDS}
+        return {band: path for band, path in paths.items() if path.is_file()}
+
+    def native_bands(self, product, max_bytes):
+        """Cache complete USGS band files by immutable product identifier."""
+        cache = self.cache / "m2m_scenes"
+        directory = cache / product
+        directory.mkdir(parents=True, exist_ok=True)
+        paths = {band: directory / f"{band}.tif" for band in BANDS}
+        missing = {band for band, path in paths.items() if not path.exists()}
+        reused_bytes = sum(path.stat().st_size for band, path in paths.items()
+                           if band not in missing)
+        if missing:
+            ready = self.native_links(product, missing)
+
+            def download(band):
+                path = paths[band]
+                tmp = path.with_suffix(".part")
+                print(f"Downloading M2M {product} {band}", flush=True)
+                try:
+                    for attempt in range(3):
+                        try:
+                            with http("GET", ready[band], operation="M2M band download",
+                                      stream=True) as response, tmp.open("wb") as output:
+                                shutil.copyfileobj(response.raw, output, length=1024**2)
+                                expected = response.headers.get("Content-Length")
+                                if expected is not None and output.tell() != int(expected):
+                                    raise OSError("Incomplete M2M band download")
+                            break
+                        except (requests.RequestException, Urllib3HTTPError, OSError) as exc:
+                            if attempt == 2:
+                                raise RuntimeError(
+                                    f"M2M transfer failed for {product} {band}: {type(exc).__name__}"
+                                ) from None
+                            print(f"Retrying M2M transfer {product} {band}: {type(exc).__name__}", flush=True)
+                    with rasterio.open(tmp) as src:
+                        if src.count != 1 or src.dtypes != ("uint16",) or src.crs is None:
+                            raise RuntimeError(f"Invalid source raster for {product} {band}")
+                    tmp.replace(path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            started = time.monotonic()
+            order = ["B8", *(band for band in BANDS if band != "B8")]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(download, (band for band in order if band in missing)))
+            print(f"M2M transfer {product}: {time.monotonic()-started:.1f}s", flush=True)
+        os.utime(directory, None)
+        scenes = sorted((p for p in cache.iterdir() if p.is_dir()),
+                        key=lambda p: p.stat().st_mtime)
+        total = sum(p.stat().st_size for p in cache.glob("*/*.tif"))
+        stats_path = self.cache / "m2m_cache_stats.json"
+        stats = (json.loads(stats_path.read_text()) if stats_path.exists()
+                 else dict(scene_requests=0, scene_hits=0, reused_bytes=0, downloaded_bytes=0))
+        evicted = set(stats.get("evicted_products", []))
+        for key in ("evicted_scenes", "evicted_bytes", "redownloaded_scenes", "redownloaded_bytes"):
+            stats.setdefault(key, 0)
+        if product in evicted and missing:
+            size = sum(paths[band].stat().st_size for band in missing)
+            stats["redownloaded_scenes"] += 1
+            stats["redownloaded_bytes"] += size
+            print(f"M2M cache redownload {product}: {size} bytes after eviction", flush=True)
+        evicted.discard(product)
+        for old in scenes:
+            if total <= max_bytes:
+                break
+            if old != directory:
+                size = sum(p.stat().st_size for p in old.glob("*.tif"))
+                shutil.rmtree(old)
+                total -= size
+                if size:
+                    evicted.add(old.name)
+                    stats["evicted_scenes"] += 1
+                    stats["evicted_bytes"] += size
+                    print(f"M2M cache evicted {old.name}: {size} bytes", flush=True)
+        stats["evicted_products"] = sorted(evicted)
+        stats["scene_requests"] += 1
+        stats["scene_hits"] += int(not missing)
+        stats["reused_bytes"] += reused_bytes
+        stats["downloaded_bytes"] += sum(paths[band].stat().st_size for band in missing)
+        atomic_json(stats_path, stats)
+        rate = stats["scene_hits"] / stats["scene_requests"]
+        print(f"M2M cache {product}: reused {len(paths)-len(missing)}/{len(paths)} bands;"
+              f" total scene hits {stats['scene_hits']}/{stats['scene_requests']} ({rate:.1%});"
+              f" saved {stats['reused_bytes']} bytes;"
+              f" downloaded {stats['downloaded_bytes']} bytes", flush=True)
+        return paths
 
     def metadata(self, product):
         directory = self.cache / "mtl" / product
@@ -652,6 +779,94 @@ def first_valid_mosaic(mosaic, array):
     return int(valid.sum())
 
 
+def native_scene_on_grid(paths, crs, transform, height, width):
+    """Warp directly from native DN bands to the exact Sentinel window grid."""
+    result = np.zeros((len(BANDS), height, width), dtype="uint16")
+    for band, dest in zip(BANDS, result, strict=True):
+        warp_native_band(paths[band], dest, crs, transform)
+    return result
+
+
+def warp_native_band(path, dest, crs, transform):
+    with rasterio.open(path) as src:
+        if src.count != 1 or src.dtypes != ("uint16",) or src.crs is None:
+            raise RuntimeError("Unexpected native Landsat band layout")
+        reproject(rasterio.band(src, 1), dest, src_nodata=0, dst_nodata=0,
+                  dst_crs=crs, dst_transform=transform, resampling=Resampling.nearest)
+
+
+def native_window_on_grid(service, product, crs, transform, height, width, *,
+                          prefetched=None, start_prefetch=None):
+    """Try remote native DN reads, refreshing a rejected batch of URLs once."""
+    grid = (crs, transform, height, width)
+    started = time.monotonic()
+    cached = service.cached_native_bands(product)
+    if cached:
+        os.utime(next(iter(cached.values())).parent, None)
+    for attempt in range(2):
+        try:
+            paths = dict(cached)
+            missing = set(BANDS) - paths.keys()
+            if missing and attempt == 0 and prefetched is not None:
+                paths.update({band: url for band, url in prefetched.result().items()
+                              if band in missing})
+            missing = set(BANDS) - paths.keys()
+            if missing:
+                paths.update(service.native_links(product, missing))
+            if start_prefetch is not None:
+                start_prefetch()
+                start_prefetch = None
+
+            result = np.zeros((len(BANDS), height, width), dtype="uint16")
+
+            def read(band):
+                with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+                                  GDAL_HTTP_CONNECTTIMEOUT="15", GDAL_HTTP_TIMEOUT="45",
+                                  GDAL_HTTP_LOW_SPEED_LIMIT="1024", GDAL_HTTP_LOW_SPEED_TIME="25"):
+                    warp_native_band(paths[band], result[BANDS.index(band)], crs, transform)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                order = ["B8", *(band for band in BANDS if band != "B8")]
+                list(pool.map(read, order))
+            print(f"M2M window {product} elapsed={time.monotonic()-started:.1f}s"
+                  f" cached_bands={len(cached)}/{len(BANDS)}", flush=True)
+            return result
+        except (RuntimeError, rasterio.errors.RasterioError, KeyError) as exc:
+            if attempt == 0:
+                print(f"M2M window refresh {product}: {type(exc).__name__}", flush=True)
+    print(f"M2M window fallback {product}: using full bands", flush=True)
+    return native_scene_on_grid(service.native_bands(product, service.native_cache_bytes), *grid)
+
+
+def landsat_scene_inputs(service, scenes):
+    """Supply at most the next scene's links while the current scene is read."""
+    if not getattr(service, "native_window", False) or len(scenes) < 2:
+        for scene in scenes:
+            yield scene, None, None
+        return
+    # Keep M2M authentication state independent of foreground link refreshes.
+    prefetch_service = Services(service.cache)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = None
+        try:
+            for index, scene in enumerate(scenes):
+                current, pending = pending, None
+
+                def start_next():
+                    nonlocal pending
+                    if index + 1 < len(scenes):
+                        product = scenes[index + 1]["id"]
+                        missing = set(BANDS) - service.cached_native_bands(product).keys()
+                        if missing:
+                            print(f"M2M window prefetch {product}: {len(missing)} missing bands", flush=True)
+                            pending = executor.submit(prefetch_service.native_links, product, missing)
+
+                yield scene, current, start_next
+        finally:
+            if pending is not None:
+                pending.cancel()
+
+
 def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
     directory = root / "windows" / "default" / name
     meta = json.loads((directory / "metadata.json").read_text())
@@ -668,6 +883,7 @@ def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
     transform = Affine(projection["x_resolution"], 0, x0*projection["x_resolution"],
                        0, projection["y_resolution"], y0*projection["y_resolution"])
     bbox = transform_bounds(crs, "EPSG:4326", *rasterio.transform.array_bounds(height, width, transform))
+    native_cache_bytes = getattr(service, "native_cache_bytes", None)
     report = []
     for index, period in enumerate(periods):
         layer_dir = directory / "layers" / ("landsat" if index == 0 else f"landsat.{index}")
@@ -684,17 +900,30 @@ def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
         scenes = service.scenes(bbox, period)
         used = []
         covered = None
-        for scene in scenes[:max_scenes]:
-            mtl, path = service.metadata(scene["id"])
-            array = scene_on_grid(service, scene, mtl, crs, transform, height, width,
-                                  tile_size, workers, covered=covered,
-                                  use_tile_cache=service.tile_cache is not None)
-            added = first_valid_mosaic(mosaic, array)
-            if added:
-                used.append({"id": scene["id"], "mtl_sha256": sha(path), "pixels": added})
-            covered = (mosaic > 0).all(axis=0)
-            if covered.all():
-                break
+        with closing(landsat_scene_inputs(service, scenes[:max_scenes])) as inputs:
+            for scene, prefetched, start_prefetch in inputs:
+                if native_cache_bytes is not None:
+                    if getattr(service, "native_window", False):
+                        array = native_window_on_grid(
+                            service, scene["id"], crs, transform, height, width,
+                            prefetched=prefetched, start_prefetch=start_prefetch,
+                        )
+                    else:
+                        paths = service.native_bands(scene["id"], native_cache_bytes)
+                        array = native_scene_on_grid(paths, crs, transform, height, width)
+                    provenance = {"source": "usgs_m2m_original_dn"}
+                else:
+                    mtl, path = service.metadata(scene["id"])
+                    array = scene_on_grid(service, scene, mtl, crs, transform, height, width,
+                                          tile_size, workers, covered=covered,
+                                          use_tile_cache=service.tile_cache is not None)
+                    provenance = {"mtl_sha256": sha(path), "source": "cdse_recovered_dn"}
+                added = first_valid_mosaic(mosaic, array)
+                if added:
+                    used.append({"id": scene["id"], "pixels": added, **provenance})
+                covered = (mosaic > 0).all(axis=0)
+                if covered.all():
+                    break
         coverage = float((mosaic > 0).all(axis=0).mean())
         if coverage == 0:
             raise RuntimeError(f"No valid Landsat data for {name} period {period}; input retained")
@@ -724,15 +953,21 @@ def run(command):
 
 def upload_window(root, name, prefix):
     directory = root / "windows" / "default" / name
+    sentinel_uploaded = (root / "done_s1s2" / (name + ".json")).exists()
+    manifest_name = "landsat_upload_manifest.json" if sentinel_uploaded else "upload_manifest.json"
     files = sorted(p for p in directory.rglob("*") if p.is_file()
-                   and p != directory / "upload_manifest.json")
+                   and p.name not in {"upload_manifest.json", "landsat_upload_manifest.json"})
     if any(p.is_symlink() for p in directory.rglob("*")):
         raise RuntimeError("Refusing cleanup of a window containing symlinks")
     records = [{"path": str(p.relative_to(directory)), "bytes": p.stat().st_size} for p in files]
-    manifest = directory / "upload_manifest.json"
+    manifest = directory / manifest_name
     atomic_json(manifest, records)
     remote = prefix.rstrip("/") + f"/windows/default/{name}/"
+    # Always sync the updated descriptor, even if the previous Sentinel-only
+    # descriptor happened to have the same size.
     run(["ossutil", "sync", str(directory) + "/", remote])
+    if sentinel_uploaded:
+        run(["ossutil", "cp", "--force", str(directory / "items.json"), remote + "items.json"])
     return remote
 
 
@@ -753,6 +988,10 @@ if __name__ == "__main__":
 
 
 def materialize_s1s2(root, name):
+    uploaded = root / "done_s1s2" / (name + ".json")
+    if uploaded.exists():
+        print("S1/S2 already uploaded:", name, flush=True)
+        return
     print("Preparing S1/S2:", name, flush=True)
     directory = root / "windows/default" / name
     for stage in ("prepare", "materialize"):
@@ -798,6 +1037,11 @@ def pending_windows(root, names, args):
                 shutil.rmtree(directory / "layers")
             print("Already uploaded:", name, flush=True)
             continue
+        s1s2_marker = root / "done_s1s2" / (name + ".json")
+        if args.s1s2 and s1s2_marker.exists():
+            record = json.loads(s1s2_marker.read_text())
+            if record["oss_prefix"] != args.oss_prefix:
+                raise RuntimeError("S1/S2 upload marker belongs to a different OSS destination")
         yield name
 
 
@@ -825,13 +1069,17 @@ def main():
     parser.add_argument("--oss-prefix", help="New isolated oss:// prefix; omit for local validation")
     parser.add_argument("--window", help="One window; otherwise read window_names.txt")
     parser.add_argument("--s1s2", action="store_true", help="Run existing rslearn prepare/materialize first")
+    parser.add_argument("--landsat-m2m", action="store_true", help="Download native Level-1 bands via USGS M2M")
     parser.add_argument("--cleanup", action="store_true", help="Remove local layers only after successful upload")
     parser.add_argument("--tile-size", type=int, default=512)
     parser.add_argument("--max-scenes", type=int, default=20)
     parser.add_argument("--landsat-workers", type=int, default=4, help="Concurrent CDSE tile requests")
     parser.add_argument("--landsat-cache-gib", type=float, default=16,
-                        help="Shared source tile cache size in GiB (0 disables caching)")
+                        help="Shared Landsat cache size in GiB (0 disables reuse across uploads with --cleanup)")
+    parser.add_argument("--landsat-m2m-window", action="store_true")
     args = parser.parse_args()
+    if args.landsat_m2m_window and not args.landsat_m2m:
+        parser.error("--landsat-m2m-window requires --landsat-m2m")
     if args.landsat_workers < 1:
         parser.error("--landsat-workers must be positive")
     if not math.isfinite(args.landsat_cache_gib) or args.landsat_cache_gib < 0:
@@ -855,7 +1103,10 @@ def main():
             raise RuntimeError("Existing landsat config differs. Use an isolated dataset and remove its old landsat layer config first.")
         config["layers"]["landsat"] = wanted
         atomic_json(root / "config.json", config)
-        if args.landsat_cache_gib:
+        if args.landsat_m2m:
+            service.native_cache_bytes = int(args.landsat_cache_gib * 2**30)
+            service.native_window = args.landsat_m2m_window
+        elif args.landsat_cache_gib:
             service.tile_cache = ProcessTileCache(
                 service.cache / "source_tiles", int(args.landsat_cache_gib * 2**30)
             )
@@ -873,6 +1124,10 @@ def main():
                                        "upload_check": "ossutil_sync_exit_status"})
                     if args.cleanup:
                         shutil.rmtree(directory / "layers")
+                        if args.landsat_m2m and not args.landsat_cache_gib:
+                            cache = service.cache / "m2m_scenes"
+                            if cache.exists():
+                                shutil.rmtree(cache)
                 print("Completed:", name, flush=True)
 
 

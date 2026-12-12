@@ -353,3 +353,121 @@ def test_batch_overlaps_s1s2_with_serial_landsat_and_upload(tmp_path, monkeypatc
     assert ready == {"hru_1", "hru_3", "hru_4"}
     assert landsat == uploads == ["hru_1", "hru_3", "hru_4"]
     assert len(list((tmp_path / "done_all").glob("*.json"))) == 4
+
+
+def test_native_m2m_bands_preserve_dn_and_align_to_target_window(tmp_path):
+    import rasterio
+
+    crs = CRS.from_epsg(32613)
+    source_transform = Affine(30, 0, 500000, 0, -30, 4400000)
+    target_transform = source_transform * Affine.translation(1, 1) * Affine.scale(1 / 3)
+    paths = {}
+    expected = []
+    for i, band in enumerate(batch.BANDS, start=1):
+        path = tmp_path / f"{band}.tif"
+        paths[band] = path
+        values = (np.arange(9, dtype="uint16").reshape(3, 3) + 100 * i)
+        with rasterio.open(path, "w", driver="GTiff", width=3, height=3, count=1,
+                           dtype="uint16", crs=crs, transform=source_transform) as dst:
+            dst.write(values, 1)
+        expected.append(np.full((3, 3), values[1, 1], dtype="uint16"))
+
+    result = batch.native_scene_on_grid(paths, crs, target_transform, 3, 3)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_m2m_window_refresh_and_fallback(monkeypatch, failures):
+    import rasterio
+
+    service = Mock(native_cache_bytes=42, cached_native_bands=Mock(return_value={}))
+    service.native_links.side_effect = [
+        {band: f"{attempt}/{band}" for band in batch.BANDS}
+        for attempt in range(2)
+    ]
+
+    def warp(path, dest, crs, transform):
+        attempt, band = path.split("/")
+        if int(attempt) < failures:
+            raise rasterio.errors.RasterioIOError("read failed")
+        dest[:] = int(band[1:])
+
+    monkeypatch.setattr(batch, "warp_native_band", warp)
+    fallback = Mock(return_value=np.full((11, 2, 3), 99, dtype="uint16"))
+    monkeypatch.setattr(batch, "native_scene_on_grid", fallback)
+    grid = (CRS.from_epsg(32613), Affine.identity(), 2, 3)
+    data = batch.native_window_on_grid(service, "scene", *grid)
+    assert service.native_links.call_count == 2
+    if failures == 2:
+        service.native_bands.assert_called_once_with("scene", 42)
+        fallback.assert_called_once_with(service.native_bands.return_value, *grid)
+        assert (data == 99).all()
+    else:
+        service.native_bands.assert_not_called()
+        np.testing.assert_array_equal(data[:, 0, 0], np.arange(1, 12))
+
+
+def test_landsat_prefetch_only_starts_next_scene(monkeypatch):
+    service = Mock(native_window=True, cached_native_bands=Mock(return_value={}))
+    prefetch = Mock()
+    monkeypatch.setattr(batch, "Services", Mock(return_value=prefetch))
+    scenes = [{"id": "a"}, {"id": "b"}, {"id": "c"}]
+    with closing(batch.landsat_scene_inputs(service, scenes)) as inputs:
+        scene, future, start = next(inputs)
+        assert scene == scenes[0] and future is None
+        start()
+        scene, future, _ = next(inputs)
+        assert scene == scenes[1]
+        assert future.result() is prefetch.native_links.return_value
+    prefetch.native_links.assert_called_once_with("b", set(batch.BANDS))
+
+
+def test_expired_prefetched_links_are_refreshed(monkeypatch):
+    from concurrent.futures import Future
+    import rasterio
+
+    future = Future()
+    future.set_result({band: "expired" for band in batch.BANDS})
+    service = Mock(cached_native_bands=Mock(return_value={}))
+    service.native_links.return_value = dict.fromkeys(batch.BANDS, "renewed")
+
+    def warp(path, dest, crs, transform):
+        if path == "expired":
+            raise rasterio.errors.RasterioIOError("HTTP 403")
+        dest[:] = 3
+
+    monkeypatch.setattr(batch, "warp_native_band", warp)
+    result = batch.native_window_on_grid(
+        service, "b", CRS.from_epsg(32613), Affine.identity(), 2, 3, prefetched=future
+    )
+    service.native_links.assert_called_once_with("b", set(batch.BANDS))
+    service.native_bands.assert_not_called()
+    assert (result == 3).all()
+
+
+@pytest.mark.parametrize("cached_names", [["B8"], batch.BANDS])
+def test_window_requests_only_uncached_bands(tmp_path, monkeypatch, cached_names):
+    cache = tmp_path / "m2m_scenes" / "scene"
+    cache.mkdir(parents=True)
+    for band in cached_names:
+        (cache / f"{band}.tif").touch()
+
+    service = batch.Services(tmp_path)
+    missing = set(batch.BANDS) - set(cached_names)
+    request = Mock(return_value={band: f"remote/{band}" for band in missing})
+    monkeypatch.setattr(service, "native_links", request)
+
+    def warp(path, dest, crs, transform):
+        band = str(path).rsplit("/", 1)[-1].removesuffix(".tif")
+        assert isinstance(path, batch.Path) == (band in cached_names)
+        dest[:] = int(band[1:])
+
+    monkeypatch.setattr(batch, "warp_native_band", warp)
+    data = batch.native_window_on_grid(
+        service, "scene", CRS.from_epsg(32613), Affine.identity(), 2, 3
+    )
+    np.testing.assert_array_equal(data[:, 0, 0], np.arange(1, 12))
+    if missing:
+        request.assert_called_once_with("scene", missing)
+    else:
+        request.assert_not_called()

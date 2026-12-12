@@ -1,9 +1,49 @@
-# Basin CDSE Landsat batch
+# CAMELS S1/S2 and Landsat batch
 
-This is an independent replacement for the chat's S1/S2-only `run_windows.sh`.
-Copy all three Python/shell scripts together to the ECS rslearn `scripts/` directory.
-The local dataset must already contain config.json, window_names.txt and window
-metadata created with a 480 m halo. Use a new OSS prefix for combined results.
+Run the batch from the rslearn checkout on the server. For an existing run, reuse
+the dataset root, prepared windows and OSS prefix so the completion markers
+continue to apply. Choose a separate prefix for a fresh run.
+
+## Resume the production M2M batch
+
+After the current process exits or is stopped, run the following on Aliyun.
+The batch takes a dataset lock to prevent simultaneous writers.
+
+```bash
+cd /home/qupengfei/code/rslearn
+set -a
+. ./.env
+set +a
+export PYTHONPATH="$PWD"
+
+dataset="$PWD/data/camels671_all_2025"
+mkdir -p "$dataset/logs"
+nohup .venv/bin/python -u scripts/basin_cdse_batch.py \
+  --root "$dataset" --oss-prefix oss://olmoearth/camels_us_2025_v1 \
+  --s1s2 --landsat-m2m --landsat-m2m-window --landsat-cache-gib 24 --cleanup \
+  >> "$dataset/logs/batch_landsat_m2m_repository.log" 2>&1 < /dev/null &
+echo "$!" > "$dataset/logs/batch.pid"
+tail -n 40 -f "$dataset/logs/batch_landsat_m2m_repository.log"
+```
+
+M2M mode requires `M2M_USERNAME` and `M2M_TOKEN` in the server's `.env`.
+It uses CDSE STAC for scene selection and USGS M2M for original Level-1 DN.
+Window mode reads cached full bands locally and requests signed links only for
+missing bands, with up to four concurrent reads and B8 first in the queue.
+It prefetches links for at most one next scene within the current period.
+After a failed window read it requests fresh links and retries once. If that
+fails, the full-band path uses up to two concurrent downloads and caches them
+under `cache/landsat_cdse/m2m_scenes/`. The cache budget is applied during
+full-band processing. Cache and eviction counters are kept in
+`cache/landsat_cdse/m2m_cache_stats.json`.
+
+Finished uploads are skipped using `done_all/`. A matching `done_s1s2/` marker
+allows Landsat to be added to the existing OSS window without redoing S1/S2.
+Existing local Landsat periods marked `completed` are reused, including any
+already completed with the CDSE route. The batch records success after upload
+and then deletes local materialized layers when `--cleanup` is supplied.
+
+## Fresh dataset
 
 For a fresh dataset, use the supplied window creator (requires the shapefile and
 its .shx/.dbf/.prj sidecars, hru_id field, and exactly 671 features):
@@ -20,11 +60,12 @@ calendar months. The first five days are not included in the selected mosaics.
 All imagery from a selected period need not be read: cloud-ranked scenes fill
 spatial coverage, matching a first-valid mosaic rather than a temporal average.
 
-## Credentials and dependencies
+## Credentials and dependencies for both routes
 
 Activate the ECS rslearn environment. Install `requests rasterio numpy filelock`
 with `uv pip install --python .venv/bin/python ...` if needed.
-Set these environment variables without putting secrets in shell command history:
+The CDSE Process API route also needs the Sentinel Hub credentials below.
+Set credentials without putting secrets in shell command history:
 
 ```bash
 read -r -p 'Sentinel Hub client ID: ' SH_CLIENT_ID
@@ -38,7 +79,7 @@ The token supplied to M2M must be an EROS application token authorized for M2M.
 The Sentinel Hub OAuth client is separate from CDSE S3 credentials. Never store
 either secret in the dataset or upload manifests.
 
-## Single basin, local-only verification
+## CDSE Process API single-basin verification
 
 The S2 items.json must have `group_time_ranges`; their order is preserved. Existing
 S1/S2 metadata is retained even if its TIFFs were cleaned up after upload.
@@ -53,7 +94,7 @@ No OSS operations or cleanup occur without their explicit flags. Check
 MTLs are cached under `cache/landsat_cdse/mtl/<full-product-id>/` and STAC searches
 under `cache/landsat_cdse/search/`. No full-scene image cache is created.
 
-## Unified S1/S2 + Landsat + OSS
+## CDSE Process API batch example
 
 ```bash
 export OSS_PREFIX=oss://YOUR_BUCKET/hcdn_all_2025_v1
@@ -74,8 +115,8 @@ nohup bash scripts/run_windows.sh --cleanup \
 Completion records use `done_all/*.json`, not the previous `done/*.done`; previous
 S1/S2-only completion is never mistaken for complete three-sensor output.
 Planetary Computer Sentinel-1 and Sentinel-2 resume each prepared period
-independently. They read up to two assets simultaneously, with up to eight
-workers per asset and 1024×1024 read blocks. A
+independently. The batch rolls up to two windows concurrently. Each window reads up to two
+assets simultaneously, with four workers per asset and 1024×1024 read blocks. A
 COG HTTP request has a 20-second connect timeout and a 180-second transfer
 timeout. Transfers below 1 KiB/s for 45 seconds are aborted. The worker closes
 its raster handles and retries the block once before falling back to the
