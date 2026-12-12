@@ -137,6 +137,9 @@ def test_tile_workers_reuse_separate_sessions_and_close_them(monkeypatch):
     with closing(batch.iter_tile_responses(fetch, range(20), workers)) as responses:
         assert next(responses) == (0, 0)
         assert next(responses) == (1, 1)
+        # Observe more requests than workers before cancelling queued work.
+        for index in range(2, workers + 1):
+            assert next(responses) == (index, index)
         # Exit early to exercise generator cleanup with work queued.
 
     assert len(per_worker) == len(sessions) == workers
@@ -603,3 +606,45 @@ def test_cross_period_links(tmp_path, monkeypatch, case):
     assert bg.scenes.call_count == 1
     assert bg.scenes.call_args.args[1] == periods[2]
     assert svc.scenes.call_count == (2 if case == "failure" else 1)
+
+
+@pytest.mark.parametrize("failures", [0, 1, 2])
+def test_header_prefetch_reuse_refresh_and_cleanup(tmp_path, monkeypatch, failures):
+    import rasterio
+
+    grid = CRS.from_epsg(32613), Affine(10, 0, 400000, 0, -10, 4100000)
+    tif = tmp_path / "sample.tif"
+    with rasterio.open(tif, "w", driver="GTiff", width=3, height=2, count=1,
+                       dtype="uint16", crs=grid[0], transform=grid[1]) as ds:
+        ds.write(np.full((2, 3), 13, dtype="uint16"), 1)
+    real_open = rasterio.open
+    handles = []
+    calls = []
+    opened = []
+    svc = Mock(native_cache_bytes=42, cached_native_bands=Mock(return_value={"B11": tif}))
+
+    def links(product, missing):
+        assert all(ds.closed for ds in handles)
+        calls.append(product)
+        return {b: f"https://example.invalid/{len(calls)}/{b}" for b in missing}
+
+    def fake_open(path):
+        opened.append(path)
+        if str(path).endswith("/B7") and len(calls) <= failures:
+            raise rasterio.errors.RasterioIOError("expired")
+        ds = real_open(tif)
+        handles.append(ds)
+        return ds
+
+    monkeypatch.setattr(rasterio, "open", fake_open)
+    svc.native_links.side_effect = links
+    svc.native_bands.return_value = dict.fromkeys(batch.BANDS, tif)
+    header = Mock(wraps=batch.open_native_header)
+    monkeypatch.setattr(batch, "open_native_header", header)
+    data = batch.native_window_on_grid(svc, "scene", *grid, 2, 3)
+    assert (data == 13).all()
+    assert len(calls) == min(failures + 1, 2)
+    assert header.call_count == 6 * len(calls)
+    assert len(opened) == 11 * (failures + 1)
+    assert all(ds.closed for ds in handles)
+    assert svc.native_bands.call_count == int(failures == 2)

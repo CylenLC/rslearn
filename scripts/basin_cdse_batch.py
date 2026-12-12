@@ -835,7 +835,7 @@ def gap_slices(covered):
 
 
 def warp_native_band(path, dest, crs, transform, *, gap=None):
-    with rasterio.open(path) as src:
+    with (path.result() if isinstance(path, Future) else rasterio.open(path)) as src:
         if src.count != 1 or src.dtypes != ("uint16",) or src.crs is None:
             raise RuntimeError("Unexpected native Landsat band layout")
         # Keep the original GDAL approximation grid across UTM zones.
@@ -845,6 +845,47 @@ def warp_native_band(path, dest, crs, transform, *, gap=None):
             dest = dest[rows, cols]
         reproject(rasterio.band(src, 1), dest, src_nodata=0, dst_nodata=0,
                   dst_crs=crs, dst_transform=transform, resampling=Resampling.nearest)
+
+
+def native_read_env():
+    return rasterio.Env(
+        CPL_VSIL_CURL_CHUNK_SIZE=str(256 * 1024),
+        CPL_VSIL_CURL_CACHE_SIZE=str(32 * 1024**2),
+        GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+        GDAL_HTTP_CONNECTTIMEOUT="15", GDAL_HTTP_TIMEOUT="45",
+        GDAL_HTTP_LOW_SPEED_LIMIT="1024", GDAL_HTTP_LOW_SPEED_TIME="25",
+    )
+
+
+def open_native_header(url):
+    """Transfer ownership to one reader after opening the remote TIFF."""
+    with native_read_env():
+        return rasterio.open(url)
+
+
+def read_native_bands(paths, read):
+    """Overlap later remote opens with four band reads, including B8 first."""
+    order = ["B8", *(band for band in BANDS if band != "B8")]
+    headers = {}
+    try:
+        with ThreadPoolExecutor(max_workers=2) as opens, ThreadPoolExecutor(max_workers=4) as reads:
+            jobs = [reads.submit(read, band, paths[band]) for band in order[:4]]
+            for band in order[4:]:
+                path = paths[band]
+                if isinstance(path, str) and path.startswith(("https://", "http://")):
+                    headers[band] = opens.submit(open_native_header, path)
+            jobs.extend(reads.submit(read, band, headers.get(band, paths[band]))
+                        for band in order[4:])
+            for job in jobs:
+                job.result()
+    finally:
+        # Both pools have joined. Close even handles never claimed after an error.
+        for future in headers.values():
+            if not future.cancelled() and future.exception() is None:
+                src = future.result()
+                if not src.closed:
+                    src.close()
+    return len(headers)
 
 
 def native_window_on_grid(service, product, crs, transform, height, width, *,
@@ -879,23 +920,17 @@ def native_window_on_grid(service, product, crs, transform, height, width, *,
 
             result = np.zeros((len(BANDS), height, width), dtype="uint16")
 
-            def read(band):
-                with rasterio.Env(CPL_VSIL_CURL_CHUNK_SIZE=str(256 * 1024),
-                                  CPL_VSIL_CURL_CACHE_SIZE=str(32 * 1024**2),
-                                  GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
-                                  GDAL_HTTP_CONNECTTIMEOUT="15", GDAL_HTTP_TIMEOUT="45",
-                                  GDAL_HTTP_LOW_SPEED_LIMIT="1024", GDAL_HTTP_LOW_SPEED_TIME="25"):
+            def read(band, source):
+                with native_read_env():
                     dest = result[BANDS.index(band)]
                     if gap is None:
-                        warp_native_band(paths[band], dest, crs, transform)
+                        warp_native_band(source, dest, crs, transform)
                     else:
-                        warp_native_band(paths[band], dest, crs, transform, gap=gap)
+                        warp_native_band(source, dest, crs, transform, gap=gap)
 
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                order = ["B8", *(band for band in BANDS if band != "B8")]
-                list(pool.map(read, order))
+            opened = read_native_bands(paths, read)
             print(f"M2M window {product} elapsed={time.monotonic()-started:.1f}s"
-                  f" cached_bands={len(cached)}/{len(BANDS)}", flush=True)
+                  f" cached_bands={len(cached)}/{len(BANDS)} prefetched_headers={opened}", flush=True)
             return result
         except (RuntimeError, rasterio.errors.RasterioError, KeyError) as exc:
             if attempt == 0:

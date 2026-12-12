@@ -30,6 +30,9 @@ M2M mode requires `M2M_USERNAME` and `M2M_TOKEN` in the server's `.env`.
 It uses CDSE STAC for scene selection and USGS M2M for original Level-1 DN.
 Window mode reads cached full bands locally and requests signed links only for
 missing bands, with up to four concurrent reads and B8 first in the queue.
+Two additional threads open remote TIFFs after the first four bands in queue
+order. Each open dataset is handed to one reader and closed before a retry.
+Local bands bypass this prefetch. The per-scene log reports prefetched_headers.
 It prefetches links for at most one next scene. On the last candidate it
 starts selecting the next unfinished period and requesting its first scene's
 missing links. If the mosaic fills early, this starts after in-period work
