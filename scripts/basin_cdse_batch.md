@@ -34,10 +34,12 @@ missing bands, with up to four concurrent reads and B8 first in the queue.
 Two additional threads open remote TIFFs after the first four bands in queue
 order. Each open dataset is handed to one reader and closed before a retry.
 Local bands bypass this prefetch. The per-scene log reports prefetched_headers.
-It prefetches links for at most one next scene. On the last candidate it
-starts selecting the next unfinished period and requesting its first scene's
-missing links. If the mosaic fills early, this starts after in-period work
-drains. Failed speculative requests are retried in the foreground.
+Two independent workers prefetch M2M links. One requests the next scene in
+the current period. The other requests the first scene of the next unfinished
+period as soon as the current scene list is available. Neither downloads
+imagery. A failed prefetch is retried in the foreground if needed. No extra
+flag is required. Look for `M2M next period queued` and `M2M period prefetch`
+in the log to check scheduling and remaining wait time.
 Later scenes on the same CRS read only the bounding rectangle of remaining
 gaps. Cross-CRS warps and whole-band fallback retain the full target grid.
 The logged target_fraction is the candidate rectangle area, not transfer size.

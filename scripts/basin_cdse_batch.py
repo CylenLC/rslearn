@@ -1038,13 +1038,13 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
         if scenes is None:
             scenes = service.scenes(bbox, period)
 
-        def start_period():
-            nonlocal pending
-            if background is None or pending is not None:
-                return
+        # Independent of the current period's next-scene executor. Only request
+        # links here, leaving the four readers and two TIFF openers unchanged.
+        if background is not None:
             for j in range(index + 1, len(periods)):
                 if not (layer(j) / "completed").exists():
                     pending = j, pool.submit(prefetch_period, background, bbox, periods[j])
+                    print(f"M2M next period queued {name} {index+1}->{j+1}", flush=True)
                     break
 
         used = []
@@ -1054,8 +1054,6 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
                 if position == 0 and first_links:
                     prefetched = Future()
                     prefetched.set_result(first_links)
-                if background is not None and position + 1 == len(scenes[:max_scenes]):
-                    start_prefetch = start_period
                 if native_cache_bytes is not None:
                     if getattr(service, "native_window", False):
                         array = native_window_on_grid(
@@ -1081,8 +1079,6 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
         coverage = float((mosaic > 0).all(axis=0).mean())
         if coverage == 0:
             raise RuntimeError(f"No valid Landsat data for {name} period {period}; input retained")
-        # If coverage completed early, the same-period executor has now drained.
-        start_period()
         # Partial coverage is recorded; never claim an all-valid period.
         p = {"protocol": PROTOCOL, "period": period, "scenes": used,
              "valid_fraction": coverage, "candidate_count": len(scenes),

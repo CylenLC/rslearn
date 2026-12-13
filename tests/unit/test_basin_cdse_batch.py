@@ -576,8 +576,14 @@ def test_cross_period_links(tmp_path, monkeypatch, case):
         else [{"id": period[0]}])
     bg.scenes.side_effect = svc.scenes.side_effect
     ready = Event()
+    both_running = Barrier(2, timeout=3)
+    scene_ready = Event()
 
     def links(product, missing):
+        if case == "early":
+            both_running.wait()
+            if product == "unused":
+                scene_ready.set()
         if product == "2":
             ready.set()
             if case == "failure":
@@ -589,9 +595,12 @@ def test_cross_period_links(tmp_path, monkeypatch, case):
 
     def read(service, product, crs, tr, h, w, *, prefetched, start_prefetch, covered):
         seen.append(product)
-        start_prefetch()
-        if product == "0" and case != "early":
-            assert ready.wait(3)
+        if start_prefetch is not None:
+            start_prefetch()
+        if product == "0":
+            assert ready.wait(5)
+            if case == "early":
+                assert scene_ready.wait(5)
         if product == "2":
             if case == "failure":
                 assert prefetched is None
