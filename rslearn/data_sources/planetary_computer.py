@@ -331,6 +331,11 @@ class _ChunkedPlanetaryComputer(PlanetaryComputer):
     SAS_REFRESH_MARGIN = timedelta(minutes=10)
     READ_BLOCK_SIZE = 1024
     READ_WORKERS = 32
+    # Optional process-local filter for direct window reads. Preserve the VRT grid.
+    block_filter: Callable[
+        [Projection, PixelBounds, list[RasterioWindow]], list[RasterioWindow]
+    ] | None = None
+    skipped_value: float = 0
     COG_HTTP_OPTIONS = {
         "GDAL_HTTP_CONNECTTIMEOUT": "20",
         "GDAL_HTTP_TIMEOUT": "180",
@@ -406,6 +411,19 @@ class _ChunkedPlanetaryComputer(PlanetaryComputer):
             # One block establishes the real source dtype and nodata, even when
             # every output pixel is already covered.
             blocks = remaining or blocks[:1]
+        filtered = False
+        if self.block_filter is not None:
+            kept = self.block_filter(projection, bounds, blocks)
+            filtered = len(kept) != len(blocks)
+            if not kept:
+                # No in-halo pixels. Return the configured Sentinel output nodata
+                # without opening a COG just to discover its source dtype.
+                dtype = np.float32 if self.skipped_value < 0 else np.uint16
+                return (
+                    np.full((1, height, width), self.skipped_value, dtype=dtype),
+                    self.skipped_value,
+                )
+            blocks = kept
         workers = min(self.READ_WORKERS, len(blocks))
         url_lock = Lock()
         output_lock = Lock()
@@ -493,6 +511,8 @@ class _ChunkedPlanetaryComputer(PlanetaryComputer):
                             result = allocate(
                                 (pixels.shape[0], height, width), dtype=pixels.dtype
                             )
+                            if filtered:
+                                result.fill(self.skipped_value)
                             nodata = src_nodata
                         output = result
                     output[:, y : y + pixels.shape[1], x : x + pixels.shape[2]] = pixels

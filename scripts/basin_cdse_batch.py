@@ -1132,6 +1132,17 @@ def upload_window(root, name, prefix):
 S1S2_MATERIALIZE = """\
 from rslearn.data_sources.planetary_computer import Sentinel1, Sentinel2
 from rslearn.main import main
+import sys
+
+if sys.argv[1] == "--halo-input":
+    _, module_dir, shp, metadata = sys.argv[1:5]
+    del sys.argv[1:5]
+    sys.path.insert(0, module_dir)
+    from basin_cdse_batch import basin_block_filter
+    keep = basin_block_filter(shp, metadata)
+    Sentinel1.block_filter = Sentinel2.block_filter = staticmethod(keep)
+    Sentinel1.skipped_value = -32768
+    print("Enabled 480 m basin halo block filtering", flush=True)
 
 for source in (Sentinel1, Sentinel2):
     source.READ_BLOCK_SIZE = 1024
@@ -1165,7 +1176,54 @@ def stage_timing(name, stage):
         }), flush=True)
 
 
-def materialize_s1s2(root, name):
+def basin_block_filter(shp, metadata):
+    """Project one basin before starting asset threads. Never share GEOS objects."""
+    import fiona
+    import pyproj
+    import shapely
+    from functools import lru_cache
+
+    meta = json.loads(Path(metadata).read_text())
+    options = meta["options"]
+    crs = pyproj.CRS(meta["projection"]["crs"])
+    if options["halo_px"] != 48 or not crs.utm_zone:
+        raise ValueError("Expected CAMELS UTM window with 48 pixel halo")
+    with fiona.open(shp) as src:
+        project = pyproj.Transformer.from_crs(src.crs_wkt, crs, always_xy=True)
+        feature = next(f for f in src if int(f.properties["hru_id"]) == int(options["hru_id"]))
+        geom = shapely.transform(shape(feature.geometry), project.transform, interleaved=False)
+    if not geom.is_valid:
+        geom = shapely.make_valid(geom)
+    if geom.is_empty or geom.geom_type not in ("Polygon", "MultiPolygon"):
+        raise ValueError("Expected a nonempty polygonal basin")
+    left, top, right, bottom = meta["bounds"]
+    x, y, X, Y = geom.bounds
+    if min(x-left*10, -top*10-Y, right*10-X, y+bottom*10) < 479.999:
+        raise ValueError("Window does not contain the basin and its 480 m halo")
+    wkb = geom.wkb
+    epsg = crs.to_epsg()
+
+    @lru_cache(maxsize=64)
+    def intersects(x0, y0, blocks):
+        # Concurrent cache misses each own their geometry and prepared index.
+        local_geom = shapely.from_wkb(wkb)
+        shapely.prepare(local_geom)
+        return tuple(shapely.dwithin(local_geom, shapely.box(
+            (x0+x)*10, -(y0+y+h)*10, (x0+x+w)*10, -(y0+y)*10,
+        ), 480.001) for x, y, w, h in blocks)
+
+    def keep(projection, bounds, blocks):
+        if (projection.crs.to_epsg() != epsg or projection.x_resolution != 10
+                or projection.y_resolution != -10):
+            raise ValueError("Asset projection differs from the 10 m basin grid")
+        key = tuple((b.col_off, b.row_off, b.width, b.height) for b in blocks)
+        flags = intersects(bounds[0], bounds[1], key)
+        return [b for b, use in zip(blocks, flags, strict=True) if use]
+
+    return keep
+
+
+def materialize_s1s2(root, name, basin_shp=None):
     uploaded = root / "done_s1s2" / (name + ".json")
     if uploaded.exists():
         print("S1/S2 already uploaded:", name, flush=True)
@@ -1176,6 +1234,9 @@ def materialize_s1s2(root, name):
         launcher = [sys.executable, "-m", "rslearn.main"]
         if stage == "materialize":
             launcher = [sys.executable, "-c", S1S2_MATERIALIZE]
+            if basin_shp:
+                launcher.extend(["--halo-input", str(Path(__file__).resolve().parent),
+                                 str(basin_shp), str(directory / "metadata.json")])
         with stage_timing(name, f"s1s2_{stage}"):
             run([*launcher, "dataset", stage, "--root", str(root), "--window", name,
                  "--group", "default", "--enabled-layers", "sentinel1,sentinel2_l2a",
@@ -1224,13 +1285,18 @@ def pending_windows(root, names, args):
         yield name
 
 
-def windows_ready_for_landsat(root, pending, include_s1s2):
+def windows_ready_for_landsat(root, pending, include_s1s2, basin_shp=None):
     if not include_s1s2:
         yield from pending
         return
+    def materialize(name):
+        if basin_shp:
+            return materialize_s1s2(root, name, basin_shp)
+        return materialize_s1s2(root, name)
+
     with ThreadPoolExecutor(max_workers=2) as executor:
         jobs = deque(
-            (name, executor.submit(materialize_s1s2, root, name))
+            (name, executor.submit(materialize, name))
             for name in islice(pending, 2)
         )
         # Keep at most two windows ahead of the current Landsat/upload stage.
@@ -1239,7 +1305,7 @@ def windows_ready_for_landsat(root, pending, include_s1s2):
             with stage_timing(name, "wait_s1s2"):
                 job.result()
             if (next_name := next(pending, None)) is not None:
-                jobs.append((next_name, executor.submit(materialize_s1s2, root, next_name)))
+                jobs.append((next_name, executor.submit(materialize, next_name)))
             yield name
 
 
@@ -1248,6 +1314,7 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--oss-prefix", help="New isolated oss:// prefix; omit for local validation")
     parser.add_argument("--window", help="One window; otherwise read window_names.txt")
+    parser.add_argument("--basin-shp", type=Path, help="Skip Sentinel blocks outside the 480 m basin halo")
     parser.add_argument("--s1s2", action="store_true", help="Run existing rslearn prepare/materialize first")
     parser.add_argument("--landsat-m2m", action="store_true", help="Download native Level-1 bands via USGS M2M")
     parser.add_argument("--cleanup", action="store_true", help="Remove local layers only after successful upload")
@@ -1291,7 +1358,7 @@ def main():
                 service.cache / "source_tiles", int(args.landsat_cache_gib * 2**30)
             )
         pending = pending_windows(root, names, args)
-        with closing(windows_ready_for_landsat(root, pending, args.s1s2)) as ready:
+        with closing(windows_ready_for_landsat(root, pending, args.s1s2, args.basin_shp)) as ready:
             for name in ready:
                 directory = root / "windows/default" / name
                 done = root / "done_all" / (name + ".json")

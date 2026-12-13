@@ -648,3 +648,32 @@ def test_header_prefetch_reuse_refresh_and_cleanup(tmp_path, monkeypatch, failur
     assert len(opened) == 11 * (failures + 1)
     assert all(ds.closed for ds in handles)
     assert svc.native_bands.call_count == int(failures == 2)
+
+
+def test_basin_halo_thread_isolation_and_asset_offsets(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    import json
+
+    fiona = pytest.importorskip("fiona")
+    pytest.importorskip("pyproj")
+    shp = tmp_path / "basin.shp"
+    schema = {"geometry": "Polygon", "properties": {"hru_id": "int"}}
+    with fiona.open(shp, "w", driver="ESRI Shapefile", schema=schema, crs="EPSG:32618") as f:
+        f.write({"geometry": batch.box(500000, 4100000, 500100, 4100100).__geo_interface__,
+                 "properties": {"hru_id": 42}})
+    meta = tmp_path / "metadata.json"
+    meta.write_text(json.dumps({"projection": {"crs": "EPSG:32618"},
+                                "bounds": [47000, -410100, 50100, -409900],
+                                "options": {"hru_id": 42, "halo_px": 48}}))
+    keep = batch.basin_block_filter(shp, meta)
+    proj = SimpleNamespace(crs=CRS.from_epsg(32618), x_resolution=10, y_resolution=-10)
+    blocks = [Window(0, 0, 1024, 100), Window(1024, 0, 10, 100)]
+
+    def check(i):
+        # The narrow block's right edge touches the halo exactly at offset zero.
+        x = 50000 - 48 - 1034 - i
+        return keep(proj, (x, -410050, x+1034, -409950), blocks)
+
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(check, range(100))) == [blocks[1:]] + [[]] * 99

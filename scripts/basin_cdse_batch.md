@@ -20,6 +20,7 @@ dataset="$PWD/data/camels671_all_2025"
 mkdir -p "$dataset/logs"
 nohup .venv/bin/python -u scripts/basin_cdse_batch.py \
   --root "$dataset" --oss-prefix oss://olmoearth/camels_us_2025_v1 \
+  --basin-shp "$PWD/data/hcdn_s1s2_2025/source/HCDN_nhru_final_671.shp" \
   --s1s2 --landsat-m2m --landsat-m2m-window --landsat-cache-gib 24 --cleanup \
   >> "$dataset/logs/batch_landsat_m2m_repository.log" 2>&1 < /dev/null &
 echo "$!" > "$dataset/logs/batch.pid"
@@ -214,3 +215,15 @@ This checks all bands against M2M data reprojected to the SAME target grid, incl
 NoData-mask agreement, and exits nonzero for any integer-DN discrepancy. It does
 not assume a successful single scene validates all acquisitions or downstream
 embedding quality. An actual OSS round trip must be run in the ECS environment.
+
+## Sentinel basin read filtering
+
+Pass `--basin-shp` with the original CAMELS polygons keyed by hru_id.
+Each materialization subprocess projects its basin onto the existing 10 m UTM
+grid and checks that the 480 m halo fits. Only whole 1024-pixel blocks
+(including partial edge blocks) disjoint from this halo are skipped.
+Boundary blocks retain the original VRT grid and can include exterior data.
+Skipped regions use the CAMELS S1/S2 nodata values (-32768 and 0).
+Do not rely on coverage outside the halo. Previously completed periods,
+OSS layout and Landsat processing are unchanged. Omit the flag to read full
+rectangles on future runs. Filtering needs Fiona, PyProj and Shapely 2.1+.

@@ -426,3 +426,29 @@ def test_sentinel2_skips_filled_output_block(tmp_path, monkeypatch):
     assert not actual.array[0, 0, :, :4].any()
     unmasked = source.read_raster("sentinel2", item, ["B02"], projection, (0, 0, 8, 4))
     np.testing.assert_array_equal(unmasked.array[0, 0], pixels)
+
+
+@pytest.mark.parametrize("radar", [True, False])
+def test_basin_filter_keeps_original_grid_and_skips_empty_asset(tmp_path, monkeypatch, radar):
+    projection = Projection(WGS84_PROJECTION.crs, 0.01, -0.01)
+    source = Sentinel1(band_names=["vv"]) if radar else Sentinel2(assets=["B02"])
+    source.READ_BLOCK_SIZE = 4
+    source.skipped_value = -32768 if radar else 0
+    path = tmp_path / "source.tif"
+    pixels = np.arange(1, 41, dtype=np.float32 if radar else np.uint16).reshape(4, 10)
+    with rasterio.open(
+        path, "w", driver="GTiff", width=10, height=4, count=1, dtype=pixels.dtype,
+        crs=projection.crs, transform=affine.Affine(0.01, 0, 0, 0, -0.01, 0),
+        nodata=source.skipped_value,
+    ) as dst:
+        dst.write(pixels, 1)
+    monkeypatch.setattr(source, "get_asset_url", lambda *_: str(path))
+    args = (None, "vv" if radar else "B02", projection, (0, 0, 10, 4), Resampling.nearest)
+    source.block_filter = lambda p, b, blocks: blocks[1:]
+    actual, _ = source._read_asset(*args)
+    np.testing.assert_array_equal(actual[0, :, 4:], pixels[:, 4:])
+    assert (actual[0, :, :4] == source.skipped_value).all()
+    source.block_filter = lambda *_: []
+    monkeypatch.setattr(source, "get_asset_url", lambda *_: pytest.fail("unexpected COG read"))
+    empty, _ = source._read_asset(*args)
+    assert (empty == source.skipped_value).all()
