@@ -1142,7 +1142,7 @@ if sys.argv[1] == "--halo-input":
     Sentinel1.skipped_value = -32768
     print("Enabled 480 m basin halo block filtering", flush=True)
 
-for source, assets, readers in ((Sentinel1, 2, 4), (Sentinel2, 4, 2)):
+for source, assets, readers in ((Sentinel1, 2, 4), (Sentinel2, 8, 1)):
     source.READ_BLOCK_SIZE = 1024
     source.READ_WORKERS = readers
     source.raster_asset_workers = assets

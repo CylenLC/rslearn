@@ -710,7 +710,7 @@ def test_sentinel_materialize_launcher(monkeypatch):
     cli.assert_called_once_with()
     assert sys.argv == ["-c", "dataset", "materialize"]
     assert os.environ["CPL_VSIL_CURL_CHUNK_SIZE"] == "16384"
-    for sensor, assets, workers in ((s1, 2, 4), (s2, 4, 2)):
+    for sensor, assets, workers in ((s1, 2, 4), (s2, 8, 1)):
         assert sensor.raster_asset_workers == assets
         assert sensor.READ_WORKERS == workers
         assert sensor.READ_BLOCK_SIZE == 1024
