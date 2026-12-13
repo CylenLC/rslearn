@@ -133,8 +133,9 @@ nohup bash scripts/run_windows.sh --cleanup \
 Completion records use `done_all/*.json`, not the previous `done/*.done`; previous
 S1/S2-only completion is never mistaken for complete three-sensor output.
 Planetary Computer Sentinel-1 and Sentinel-2 resume each prepared period
-independently. The batch rolls up to two windows concurrently. Each window reads up to two
-assets simultaneously, with four workers per asset and 1024×1024 read blocks.
+independently. The batch rolls up to two windows concurrently. Each window uses up to
+eight block readers. S1 reads two assets with four workers each. S2 reads
+four assets with two workers each. Both retain 1024×1024 read blocks.
 Sentinel reads use a 16 KiB base HTTP Range size. During S2 first-valid
 compositing, blocks fully covered by valid pixels in every output band are
 omitted from later scenes. The destination grid and scene order are preserved.

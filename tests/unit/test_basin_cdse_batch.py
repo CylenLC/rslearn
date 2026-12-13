@@ -686,3 +686,32 @@ def test_basin_halo_thread_isolation_and_asset_offsets(tmp_path):
 
     with ThreadPoolExecutor(8) as pool:
         assert list(pool.map(check, range(100))) == [blocks[1:]] + [[]] * 99
+
+
+def test_sentinel_materialize_launcher(monkeypatch):
+    import os
+    import sys
+    from types import SimpleNamespace
+
+    s1 = type("Sentinel1", (), {})
+    s2 = type("Sentinel2", (), {})
+    cli = Mock()
+    monkeypatch.setitem(sys.modules, "rslearn.data_sources.planetary_computer",
+                        SimpleNamespace(Sentinel1=s1, Sentinel2=s2))
+    monkeypatch.setitem(sys.modules, "rslearn.main", SimpleNamespace(main=cli))
+    keep = Mock()
+    monkeypatch.setitem(sys.modules, "basin_cdse_batch",
+                        SimpleNamespace(basin_block_filter=Mock(return_value=keep)))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", ["-c", "--halo-input", "scripts", "shp", "meta",
+                                      "dataset", "materialize"])
+    monkeypatch.setenv("CPL_VSIL_CURL_CHUNK_SIZE", "262144")
+    exec(batch.S1S2_MATERIALIZE, {"__name__": "__main__"})
+    cli.assert_called_once_with()
+    assert sys.argv == ["-c", "dataset", "materialize"]
+    assert os.environ["CPL_VSIL_CURL_CHUNK_SIZE"] == "16384"
+    for sensor, assets, workers in ((s1, 2, 4), (s2, 4, 2)):
+        assert sensor.raster_asset_workers == assets
+        assert sensor.READ_WORKERS == workers
+        assert sensor.READ_BLOCK_SIZE == 1024
+        assert sensor.block_filter is keep

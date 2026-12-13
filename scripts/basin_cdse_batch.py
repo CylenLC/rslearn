@@ -1123,12 +1123,14 @@ def upload_window(root, name, prefix):
     return remote
 
 
-# Each window gets its own GDAL process. Two assets, each with four
-# block readers, give eight concurrent block readers per window.
+# Each window has its own GDAL process with eight block readers per sensor.
 S1S2_MATERIALIZE = """\
+import os
+import sys
+
+os.environ["CPL_VSIL_CURL_CHUNK_SIZE"] = "16384"
 from rslearn.data_sources.planetary_computer import Sentinel1, Sentinel2
 from rslearn.main import main
-import sys
 
 if sys.argv[1] == "--halo-input":
     _, module_dir, shp, metadata = sys.argv[1:5]
@@ -1140,10 +1142,11 @@ if sys.argv[1] == "--halo-input":
     Sentinel1.skipped_value = -32768
     print("Enabled 480 m basin halo block filtering", flush=True)
 
-for source in (Sentinel1, Sentinel2):
+for source, assets, readers in ((Sentinel1, 2, 4), (Sentinel2, 4, 2)):
     source.READ_BLOCK_SIZE = 1024
-    source.READ_WORKERS = 4
-    source.raster_asset_workers = 2
+    source.READ_WORKERS = readers
+    source.raster_asset_workers = assets
+    print(f"{source.__name__}: {assets} assets x {readers} readers, 1024 px blocks, 16 KiB Range", flush=True)
 
 if __name__ == "__main__":
     main()
