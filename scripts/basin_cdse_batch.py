@@ -97,7 +97,7 @@ def http(method, url, *, operation=None, session=None, **kwargs):
                 raise HTTPStatusError(label, response.status_code)
         message = f"{label}: {reason} after {time.monotonic()-started:.1f}s (attempt {attempt}/5)"
         if attempt == 5:
-            raise RuntimeError(message) from None
+            raise TemporaryFailure(message) from None
         print(f"Retrying {message}", flush=True)
         time.sleep(min(30, 2 ** (attempt - 1)))
 
@@ -1099,8 +1099,32 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
     atomic_json(directory / "landsat_provenance.json", report)
 
 
+class TemporaryFailure(RuntimeError):
+    """Retryable window failure with no raw URLs or credentials."""
+
+
 def run(command):
-    subprocess.run(command, check=True)
+    # Inspect the final diagnostic, not warnings from previously recovered reads.
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace", env={**os.environ, "PYTHONUNBUFFERED": "1"}) as proc:
+        tail = deque(maxlen=12)
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            if line.strip():
+                tail.append(line[-8192:])
+        status = proc.wait()
+    if status:
+        details = "".join(tail)
+        if status > 0 and not re.search(
+            r"No space left|Permission denied|MemoryError|Read-only file system|Disk quota|AccessDenied",
+            details, re.I
+        ) and re.search(
+            r"response_code=(?:429|5\d\d)|HTTP(?: Error| status code| response code)?[: =]+(?:429|5\d\d)"
+            r"|ConnectionError|TimeoutError|ReadTimeout|timed out|Connection reset|Read failed"
+            r"|TIFFFillTile:Read error|Temporary failure in name resolution", details, re.I
+        ):
+            raise TemporaryFailure("remote read or transport error")
+        raise subprocess.CalledProcessError(status, command)
 
 
 def upload_window(root, name, prefix):
@@ -1284,28 +1308,87 @@ def pending_windows(root, names, args):
         yield name
 
 
-def windows_ready_for_landsat(root, pending, include_s1s2, basin_shp=None):
-    if not include_s1s2:
-        yield from pending
-        return
+RETRY_DELAYS = (900, 1800, 3600)
+TRANSIENT = (TemporaryFailure, requests.Timeout, requests.ConnectionError,
+             requests.exceptions.ChunkedEncodingError)
+
+
+class WindowRetries:
+    """Keep due times through restarts, including while a retry is in flight."""
+
+    def __init__(self, root, pending):
+        self.path = root / "window_retries.json"
+        self.records = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.fresh = deque()
+        self.waiting = {}
+        self.failed = set()
+        for name in pending:
+            record = self.records.get(name)
+            if record is None:
+                self.fresh.append(name)
+            elif record["due"] is None:
+                self.failed.add(name)
+            else:
+                self.waiting[name] = record["due"]
+
+    def defer(self, name, stage, exc):
+        attempt = self.records.get(name, {}).get("failures", 0) + 1
+        due = None
+        if attempt <= len(RETRY_DELAYS):
+            due = time.time() + RETRY_DELAYS[attempt - 1]
+            self.waiting[name] = due
+        else:
+            self.failed.add(name)
+        self.records[name] = dict(failures=attempt, due=due, stage=stage, reason=type(exc).__name__)
+        atomic_json(self.path, self.records)
+        print("WINDOW_RETRY", name, self.records[name], flush=True)
+
+    def complete(self, name):
+        if self.records.pop(name, None) is not None:
+            atomic_json(self.path, self.records)
+
+    def take(self):
+        due = min(self.waiting, key=self.waiting.get, default=None)
+        if due and self.waiting[due] <= time.time():
+            del self.waiting[due]
+            return due
+        if self.fresh:
+            return self.fresh.popleft()
+        return None
+
+
+def windows_ready_for_landsat(root, queue, include_s1s2, basin_shp=None):
     def materialize(name):
-        if basin_shp:
-            return materialize_s1s2(root, name, basin_shp)
-        return materialize_s1s2(root, name)
+        if include_s1s2:
+            if basin_shp:
+                return materialize_s1s2(root, name, basin_shp)
+            return materialize_s1s2(root, name)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        jobs = deque(
-            (name, executor.submit(materialize, name))
-            for name in islice(pending, 2)
-        )
-        # Keep at most two windows ahead of the current Landsat/upload stage.
-        while jobs:
+        jobs = deque()
+
+        def fill():
+            while len(jobs) < 2 and (name := queue.take()) is not None:
+                jobs.append((name, executor.submit(materialize, name)))
+
+        while True:
+            fill()
+            if not jobs:
+                if not queue.waiting:
+                    break
+                time.sleep(max(0, min(queue.waiting.values()) - time.time()))
+                continue
             name, job = jobs.popleft()
-            with stage_timing(name, "wait_s1s2"):
-                job.result()
-            if (next_name := next(pending, None)) is not None:
-                jobs.append((next_name, executor.submit(materialize, next_name)))
+            try:
+                with stage_timing(name, "wait_s1s2"):
+                    job.result()
+            except TRANSIENT as exc:
+                queue.defer(name, "s1s2", exc)
+                continue
+            fill()
             yield name
+    if queue.failed:
+        raise RuntimeError(f"Retries exhausted for {sorted(queue.failed)}. See {queue.path}")
 
 
 def main():
@@ -1356,17 +1439,24 @@ def main():
             service.tile_cache = ProcessTileCache(
                 service.cache / "source_tiles", int(args.landsat_cache_gib * 2**30)
             )
-        pending = pending_windows(root, names, args)
+        pending = WindowRetries(root, pending_windows(root, names, args))
         with closing(windows_ready_for_landsat(root, pending, args.s1s2, args.basin_shp)) as ready:
             for name in ready:
                 directory = root / "windows/default" / name
                 done = root / "done_all" / (name + ".json")
                 print("Processing:", name, flush=True)
-                with stage_timing(name, "landsat"):
-                    materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
+                stage = "landsat"
+                try:
+                    with stage_timing(name, stage):
+                        materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
+                    if args.oss_prefix:
+                        stage = "oss_upload"
+                        with stage_timing(name, stage):
+                            remote = upload_window(root, name, args.oss_prefix)
+                except TRANSIENT as exc:
+                    pending.defer(name, stage, exc)
+                    continue
                 if args.oss_prefix:
-                    with stage_timing(name, "oss_upload"):
-                        remote = upload_window(root, name, args.oss_prefix)
                     atomic_json(done, {"protocol": PROTOCOL, "oss_prefix": args.oss_prefix,
                                        "remote": remote, "s1s2": args.s1s2,
                                        "upload_check": "ossutil_sync_exit_status"})
@@ -1377,6 +1467,7 @@ def main():
                                 cache = service.cache / "m2m_scenes"
                                 if cache.exists():
                                     shutil.rmtree(cache)
+                pending.complete(name)
                 print("Completed:", name, flush=True)
 
 

@@ -230,3 +230,16 @@ Skipped regions use the CAMELS S1/S2 nodata values (-32768 and 0).
 Do not rely on coverage outside the halo. Previously completed periods,
 OSS layout and Landsat processing are unchanged. Omit the flag to read full
 rectangles on future runs. Filtering needs Fiona, PyProj and Shapely 2.1+.
+
+### Delayed window retries
+
+After local retries, recognized transient network failures in Sentinel, Landsat
+or OSS defer the window by 15, 30, then 60 minutes. Other windows continue.
+The scheduler checks due times at slot refill and sleeps only when no work is ready.
+Restart with the same arguments and dataset root. The scheduler reuses completed
+periods and keeps the deadlines in `window_retries.json` under that root.
+A null `due` marks exhausted retries. The batch exits nonzero after remaining
+work drains. After investigating, remove only the affected key from the JSON
+while the batch is stopped to re-enable that window. Unknown failures, invalid
+configuration and local storage errors still stop the run. Only successful OSS
+uploads permit marking a window done and deleting its local layers.

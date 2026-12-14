@@ -715,3 +715,48 @@ def test_sentinel_materialize_launcher(monkeypatch):
         assert sensor.READ_WORKERS == workers
         assert sensor.READ_BLOCK_SIZE == 1024
         assert sensor.block_filter is keep
+
+
+def test_delayed_retry_resume_and_refill(tmp_path, monkeypatch):
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(batch.time, "time", clock)
+    monkeypatch.setattr(batch.time, "sleep", lambda n: setattr(clock, "return_value", clock() + n))
+    def read(root, name, shp=None):
+        if name == "a" and clock() == 100:
+            raise batch.TemporaryFailure("secret")
+    monkeypatch.setattr(batch, "materialize_s1s2", read)
+    q = batch.WindowRetries(tmp_path, "abc")
+    with closing(batch.windows_ready_for_landsat(tmp_path, q, True)) as ready:
+        assert next(ready) == "b"
+        assert next(ready) == "c"
+    assert "secret" not in q.path.read_text()
+    q = batch.WindowRetries(tmp_path, ["a"])
+    assert list(batch.windows_ready_for_landsat(tmp_path, q, True)) == ["a"]
+    assert clock() == 1000
+    q.complete("a")
+    assert not batch.WindowRetries(tmp_path, []).records
+
+
+def test_delayed_retry_exhaustion(tmp_path, monkeypatch):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(batch.time, "time", clock)
+    monkeypatch.setattr(batch.time, "sleep", lambda n: setattr(clock, "return_value", clock() + n))
+    q = batch.WindowRetries(tmp_path, ["a", "b"])
+    seen = []
+    with pytest.raises(RuntimeError, match="exhausted"):
+        for name in batch.windows_ready_for_landsat(tmp_path, q, False):
+            seen.append((name, clock()))
+            if name == "a":
+                q.defer(name, "landsat", batch.TemporaryFailure())
+    assert seen == [("a", 0), ("b", 0), ("a", 900), ("a", 2700), ("a", 6300)]
+    assert batch.WindowRetries(tmp_path, ["a"]).failed == {"a"}
+
+
+@pytest.mark.parametrize("msg,exc", [
+    ("Request failed response_code=500", batch.TemporaryFailure),
+    ("Read failed: No space left on device", batch.subprocess.CalledProcessError),
+    ("Bad config", batch.subprocess.CalledProcessError),
+])
+def test_subprocess_error_classification(msg, exc):
+    with pytest.raises(exc):
+        batch.run([batch.sys.executable, "-c", f"raise RuntimeError({msg!r})"])
