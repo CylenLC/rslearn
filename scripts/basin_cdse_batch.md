@@ -68,6 +68,15 @@ retries can overwrite existing objects. Transient upload errors follow the
 window retry schedule. The ordinary whole-window path remains available
 for datasets without pending period uploads.
 
+Sentinel jobs feed a single Landsat consumer in completion order. Each job
+reserves one of two waiting slots when submitted. A finished or failed job
+frees its reservation when dequeued, and the next eligible window starts
+before the consumer begins Landsat. This bounds running plus ready Sentinel
+jobs at two even during slow uploads. The order of scenes within a window
+is unchanged. Restarting rebuilds the queue from the window list, completed
+periods, upload receipts and persisted retry deadlines. The `wait_s1s2`
+timer uses `next_ready` because the next window is unknown until completion.
+
 Finished uploads are skipped using `done_all/`. A matching `done_s1s2/` marker
 allows Landsat to be added to the existing OSS window without redoing S1/S2.
 Existing local Landsat periods marked `completed` are reused, including any

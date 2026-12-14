@@ -313,7 +313,7 @@ def test_batch_overlaps_s1s2_with_serial_landsat_and_upload(tmp_path, monkeypatc
     batch.atomic_json(
         tmp_path / "done_all/hru_2.json", {"oss_prefix": prefix, "s1s2": True}
     )
-    pair_started = Barrier(2, timeout=5)
+    release_first = Event()
     first_uploaded = Event()
     refill_started = Event()
     ready = set()
@@ -321,8 +321,8 @@ def test_batch_overlaps_s1s2_with_serial_landsat_and_upload(tmp_path, monkeypatc
     uploads = []
 
     def s1s2(root, name):
-        if name in ("hru_1", "hru_3"):
-            pair_started.wait()
+        if name == "hru_1":
+            assert release_first.wait(timeout=5)
         if name == "hru_4":
             refill_started.set()
             assert first_uploaded.wait(timeout=5)
@@ -331,13 +331,14 @@ def test_batch_overlaps_s1s2_with_serial_landsat_and_upload(tmp_path, monkeypatc
     def process_landsat(service, root, name, tile_size, max_scenes, workers):
         assert name in ready
         assert workers == 4
-        if name == "hru_1":
+        if name == "hru_3":
             assert refill_started.wait(timeout=5)
+            release_first.set()
         landsat.append(name)
 
     def upload(root, name, prefix):
         assert landsat[-1] == name
-        if name == "hru_1":
+        if name == "hru_3":
             assert "hru_4" not in ready
             first_uploaded.set()
         uploads.append(name)
@@ -354,7 +355,9 @@ def test_batch_overlaps_s1s2_with_serial_landsat_and_upload(tmp_path, monkeypatc
     batch.main()
 
     assert ready == {"hru_1", "hru_3", "hru_4"}
-    assert landsat == uploads == ["hru_1", "hru_3", "hru_4"]
+    assert landsat == uploads
+    assert landsat[0] == "hru_3"
+    assert sorted(landsat) == ["hru_1", "hru_3", "hru_4"]
     assert len(list((tmp_path / "done_all").glob("*.json"))) == 4
 
 
@@ -727,8 +730,7 @@ def test_delayed_retry_resume_and_refill(tmp_path, monkeypatch):
     monkeypatch.setattr(batch, "materialize_s1s2", read)
     q = batch.WindowRetries(tmp_path, "abc")
     with closing(batch.windows_ready_for_landsat(tmp_path, q, True)) as ready:
-        assert next(ready) == "b"
-        assert next(ready) == "c"
+        assert sorted([next(ready), next(ready)]) == ["b", "c"]
     assert "secret" not in q.path.read_text()
     q = batch.WindowRetries(tmp_path, ["a"])
     assert list(batch.windows_ready_for_landsat(tmp_path, q, True)) == ["a"]
@@ -871,3 +873,67 @@ def test_sentinel_periods_resume_and_finalize(tmp_path, monkeypatch):
     assert synced == layers + [name]
     assert len(threads) == 1 and get_ident() not in threads
     assert not list(directory.rglob("*.tif"))
+
+
+def test_failure_refills_before_slow_peer_and_restart(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    release = Event()
+    now = Mock(return_value=10)
+    monkeypatch.setattr(batch.time, "time", now)
+    names = ["hru_1", "hru_2", "hru_3"]
+    args = SimpleNamespace(oss_prefix="oss://test", s1s2=True, cleanup=True,
+                           period_uploads=True)
+    reads = []
+
+    def read(root, name):
+        marker = root / "windows/default" / name / "layers/sentinel1/completed"
+        if marker.exists():
+            return
+        if name == "hru_1":
+            assert release.wait(5)
+        if name == "hru_2" and now() == 10:
+            raise batch.TemporaryFailure("temporary")
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        reads.append(name)
+
+    monkeypatch.setattr(batch, "materialize_s1s2", read)
+    q = batch.WindowRetries(tmp_path, names)
+    with closing(batch.windows_ready_for_landsat(tmp_path, q, True)) as ready:
+        try:
+            assert next(ready) == "hru_3"
+            assert q.waiting == {"hru_2": 910}
+            batch.atomic_json(tmp_path / "done_all/hru_3.json",
+                              {"oss_prefix": args.oss_prefix, "s1s2": True})
+        finally:
+            release.set()
+    # Restart with one fully uploaded, one Sentinel-complete and one deferred.
+    q = batch.WindowRetries(tmp_path, batch.pending_windows(tmp_path, names, args))
+    assert q.waiting == {"hru_2": 910}
+    with closing(batch.windows_ready_for_landsat(tmp_path, q, True)) as ready:
+        assert next(ready) == "hru_1"
+        now.return_value = 910
+        assert next(ready) == "hru_2"
+        q.complete("hru_2")
+        assert list(ready) == []
+    assert reads == ["hru_3", "hru_1", "hru_2"]
+    assert not batch.WindowRetries(tmp_path, []).records
+
+
+def test_completion_order_reserves_only_two_waiting_slots(tmp_path, monkeypatch):
+    started = []
+    both = Barrier(3, timeout=5)
+    def read(root, name):
+        started.append(name)
+        if name in ("b", "c"):
+            both.wait()
+
+    monkeypatch.setattr(batch, "materialize_s1s2", read)
+    q = batch.WindowRetries(tmp_path, "abcde")
+    with closing(batch.windows_ready_for_landsat(tmp_path, q, True)) as ready:
+        assert next(ready) == "a"
+        both.wait()
+        assert sorted(started) == ["a", "b", "c"]
+        assert list(q.fresh) == ["d", "e"]
+        assert sorted(ready) == list("bcde")

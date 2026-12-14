@@ -1506,27 +1506,41 @@ def windows_ready_for_landsat(root, queue, include_s1s2, basin_shp=None, uploads
                 return materialize_s1s2(root, name, basin_shp)
             return materialize_s1s2(root, name)
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        jobs = deque()
+    # Reserve a queue entry at submission, so both running jobs can finish
+    # while Landsat is busy without blocking a callback (including on close).
+    capacity = 2 if include_s1s2 else 1
+    completed = Queue(maxsize=capacity)
+    outstanding = 0
+    if include_s1s2:
+        print("Sentinel completion-order scheduling enabled, capacity 2", flush=True)
 
+    with ThreadPoolExecutor(max_workers=capacity) as executor:
         def fill():
-            while len(jobs) < 2 and (name := queue.take()) is not None:
-                jobs.append((name, executor.submit(materialize, name)))
+            nonlocal outstanding
+            while outstanding < capacity and (name := queue.take()) is not None:
+                outstanding += 1
+                future = executor.submit(materialize, name)
+                future.add_done_callback(
+                    lambda job, window=name: completed.put_nowait((window, job))
+                )
 
         while True:
             fill()
-            if not jobs:
+            if not outstanding:
                 if not queue.waiting:
                     break
                 time.sleep(max(0, min(queue.waiting.values()) - time.time()))
                 continue
-            name, job = jobs.popleft()
+            # The next window is unknown until a worker finishes.
+            with stage_timing("next_ready", "wait_s1s2"):
+                name, job = completed.get()
+            outstanding -= 1
             try:
-                with stage_timing(name, "wait_s1s2"):
-                    job.result()
+                job.result()
             except TRANSIENT as exc:
                 queue.defer(name, "s1s2", exc)
                 continue
+            # Start the replacement before serial Landsat processing.
             fill()
             yield name
     if queue.failed:
