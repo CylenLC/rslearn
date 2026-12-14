@@ -18,13 +18,14 @@ import sys
 import tarfile
 import time
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
 from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock, local
+from queue import Queue
+from threading import Lock, Thread, local
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -978,12 +979,12 @@ def prefetch_period(service, bbox, period):
     return scenes, service.native_links(product, missing) if missing else {}
 
 
-def materialize_landsat(service, root, name, tile_size, max_scenes, workers):
+def materialize_landsat(service, root, name, tile_size, max_scenes, workers, enqueue=None):
     with ThreadPoolExecutor(max_workers=1) as pool:
-        _materialize_periods(service, root, name, tile_size, max_scenes, workers, pool)
+        _materialize_periods(service, root, name, tile_size, max_scenes, workers, pool, enqueue)
 
 
-def _materialize_periods(service, root, name, tile_size, max_scenes, workers, pool):
+def _materialize_periods(service, root, name, tile_size, max_scenes, workers, pool, enqueue=None):
     directory = root / "windows" / "default" / name
     meta = json.loads((directory / "metadata.json").read_text())
     items_path = directory / "items.json"
@@ -1014,6 +1015,8 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
             saved = json.loads(checkpoint.read_text())
             if saved.get("protocol") != PROTOCOL or saved["period"] != period:
                 raise RuntimeError("Landsat output protocol/time mismatch; use a new dataset")
+            if enqueue:
+                enqueue(layer_dir.name)
             report.append(saved)
             print(f"Skipping completed {name} landsat period {index+1}/{len(periods)}", flush=True)
             continue
@@ -1089,6 +1092,8 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
             "num_channels": 11, "num_timesteps": 1, "timestamps": [period]})
         atomic_json(checkpoint, p)
         (layer_dir / "completed").touch()
+        if enqueue:
+            enqueue(layer_dir.name)
         report.append(p)
     # This descriptor supports later raster loading; provenance is retained separately.
     items = [x for x in items if x["layer_name"] != "landsat"]
@@ -1103,23 +1108,31 @@ class TemporaryFailure(RuntimeError):
     """Retryable window failure with no raw URLs or credentials."""
 
 
-def run(command):
+def run(command, on_output=None):
     # Inspect the final diagnostic, not warnings from previously recovered reads.
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, errors="replace", env={**os.environ, "PYTHONUNBUFFERED": "1"}) as proc:
+        callback_error = None
         tail = deque(maxlen=12)
         for line in proc.stdout:
             print(line, end="", flush=True)
+            if on_output and not callback_error:
+                try:
+                    on_output(line)
+                except Exception as exc:
+                    callback_error = exc
             if line.strip():
                 tail.append(line[-8192:])
         status = proc.wait()
+        if callback_error:
+            raise callback_error
     if status:
         details = "".join(tail)
         if status > 0 and not re.search(
             r"No space left|Permission denied|MemoryError|Read-only file system|Disk quota|AccessDenied",
             details, re.I
         ) and re.search(
-            r"response_code=(?:429|5\d\d)|HTTP(?: Error| status code| response code)?[: =]+(?:429|5\d\d)"
+            r"(?:response_code=|StatusCode[:=] ?)(?:429|5\d\d)|HTTP(?: Error| status code| response code)?[: =]+(?:429|5\d\d)"
             r"|ConnectionError|TimeoutError|ReadTimeout|timed out|Connection reset|Read failed"
             r"|TIFFFillTile:Read error|Temporary failure in name resolution", details, re.I
         ):
@@ -1127,7 +1140,112 @@ def run(command):
         raise subprocess.CalledProcessError(status, command)
 
 
-def upload_window(root, name, prefix):
+class PeriodUploads:
+    """One OSS worker shared by both Sentinel producers and Landsat."""
+
+    def __init__(self, root, prefix):
+        self.root = root
+        self.prefix = prefix.rstrip("/")
+        self.jobs = Queue(maxsize=2)
+        self.thread = Thread(target=self._worker, name="oss-upload")
+
+    def __enter__(self):
+        self.thread.start()
+        print("OSS period uploads enabled: 1 worker, queue depth 2", flush=True)
+        return self
+
+    def __exit__(self, *args):
+        self.jobs.put(None)
+        self.thread.join()
+
+    def _worker(self):
+        while (job := self.jobs.get()) is not None:
+            future, fn, args = job
+            try:
+                future.set_result(fn(*args))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+    def submit(self, fn, *args):
+        future = Future()
+        self.jobs.put((future, fn, args))
+        return future
+
+    def receipt(self, name, folder):
+        return self.root / "period_uploads" / name / (folder + ".json")
+
+    def remote(self, name):
+        return self.prefix + f"/windows/default/{name}/"
+
+    def period(self, name, folder):
+        directory = self.root / "windows/default" / name
+        path = directory / "layers" / folder
+        receipt = self.receipt(name, folder)
+        remote = self.remote(name) + f"layers/{folder}/"
+        if not (path / "completed").is_file() or any(f.is_symlink() for f in path.rglob("*")):
+            raise RuntimeError(f"Unsafe or incomplete period {name}/{folder}")
+        files = sorted(f for f in path.rglob("*") if f.is_file())
+        tiffs = [f for f in files if f.suffix.lower() in (".tif", ".tiff")]
+        metadata = {str(f.relative_to(directory)): sha(f) for f in files if f not in tiffs}
+        if receipt.exists():
+            saved = json.loads(receipt.read_text())
+            if (saved["remote"] != remote or saved["protocol"] != PROTOCOL
+                    or saved["metadata"] != metadata or not saved["tiffs"]):
+                raise RuntimeError(f"Period upload record mismatch: {name}/{folder}")
+            for f in tiffs:
+                if saved["tiffs"].get(str(f.relative_to(directory))) != f.stat().st_size:
+                    raise RuntimeError("Local raster differs from upload record")
+        else:
+            if len(tiffs) != 1 or any(f.stat().st_size == 0 or not (f.parent / "metadata.json").is_file()
+                                for f in tiffs):
+                raise RuntimeError(f"Missing raster or metadata: {name}/{folder}")
+            saved = dict(remote=remote, protocol=PROTOCOL, metadata=metadata,
+                         tiffs={str(f.relative_to(directory)): f.stat().st_size for f in tiffs})
+            with stage_timing(name, "oss_period_" + folder):
+                run(["ossutil", "sync", str(path) + "/", remote, "--force", "--job", "1", "--parallel", "1"])
+                atomic_json(receipt, saved)
+        for f in tiffs:
+            f.unlink()
+        print("OSS period ready", name, folder, flush=True)
+
+    @contextmanager
+    def producer(self, name):
+        pending = deque()
+        seen = set()
+
+        def enqueue(folder):
+            if folder in seen:
+                return
+            while pending and pending[0].done():
+                pending.popleft().result()
+            seen.add(folder)
+            pending.append(self.submit(self.period, name, folder))
+
+        try:
+            yield enqueue
+        finally:
+            # No outstanding deletes may race a retry, even on a failed download.
+            wait(pending)
+            for future in pending:
+                future.result()
+
+    def finalize(self, name):
+        directory = self.root / "windows/default" / name
+        layers = directory / "layers"
+        sizes = {}
+        for folder in layers.iterdir():
+            if not folder.is_dir():
+                raise RuntimeError(f"Unexpected layer entry: {folder.name}")
+            record = json.loads(self.receipt(name, folder.name).read_text())
+            if record["remote"] != self.remote(name) + f"layers/{folder.name}/":
+                raise RuntimeError("Period destination mismatch")
+            sizes.update(record["tiffs"])
+        if not sizes or any(layers.rglob("*.tif")):
+            raise RuntimeError("Incomplete period uploads")
+        return upload_window(self.root, name, self.prefix, sizes)
+
+
+def upload_window(root, name, prefix, uploaded=None):
     directory = root / "windows" / "default" / name
     sentinel_uploaded = (root / "done_s1s2" / (name + ".json")).exists()
     manifest_name = "landsat_upload_manifest.json" if sentinel_uploaded else "upload_manifest.json"
@@ -1135,13 +1253,16 @@ def upload_window(root, name, prefix):
                    and p.name not in {"upload_manifest.json", "landsat_upload_manifest.json"})
     if any(p.is_symlink() for p in directory.rglob("*")):
         raise RuntimeError("Refusing cleanup of a window containing symlinks")
-    records = [{"path": str(p.relative_to(directory)), "bytes": p.stat().st_size} for p in files]
+    sizes = {str(p.relative_to(directory)): p.stat().st_size for p in files}
+    sizes.update(uploaded or {})
+    records = [{"path": key, "bytes": sizes[key]} for key in sorted(sizes, key=Path)]
     manifest = directory / manifest_name
     atomic_json(manifest, records)
     remote = prefix.rstrip("/") + f"/windows/default/{name}/"
     # Always sync the updated descriptor, even if the previous Sentinel-only
     # descriptor happened to have the same size.
-    run(["ossutil", "sync", str(directory) + "/", remote])
+    options = ["--force", "--job", "1", "--parallel", "1"] if uploaded else []
+    run(["ossutil", "sync", str(directory) + "/", remote, *options])
     if sentinel_uploaded:
         run(["ossutil", "cp", "--force", str(directory / "items.json"), remote + "items.json"])
     return remote
@@ -1246,13 +1367,18 @@ def basin_block_filter(shp, metadata):
     return keep
 
 
-def materialize_s1s2(root, name, basin_shp=None):
+def materialize_s1s2(root, name, basin_shp=None, enqueue=None):
     uploaded = root / "done_s1s2" / (name + ".json")
     if uploaded.exists():
         print("S1/S2 already uploaded:", name, flush=True)
         return
     print("Preparing S1/S2:", name, flush=True)
     directory = root / "windows/default" / name
+    def scan(line):
+        if enqueue and ("Completed " in line or "Skipping completed " in line):
+            for marker in (directory / "layers").glob("sentinel*/completed"):
+                enqueue(marker.parent.name)
+
     for stage in ("prepare", "materialize"):
         launcher = [sys.executable, "-m", "rslearn.main"]
         if stage == "materialize":
@@ -1264,7 +1390,7 @@ def materialize_s1s2(root, name, basin_shp=None):
             run([*launcher, "dataset", stage, "--root", str(root), "--window", name,
                  "--group", "default", "--enabled-layers", "sentinel1,sentinel2_l2a",
                  "--workers", "0", "--no-ignore-errors", "--retry-max-attempts", "5",
-                 "--retry-backoff-seconds", "5"])
+                 "--retry-backoff-seconds", "5"], on_output=scan if enqueue else None)
     layers = {
         layer["layer_name"]: layer["serialized_item_groups"]
         for layer in json.loads((directory / "items.json").read_text())
@@ -1277,6 +1403,8 @@ def materialize_s1s2(root, name, basin_shp=None):
             folder = layer if index == 0 else f"{layer}.{index}"
             if not (directory / "layers" / folder / "completed").exists():
                 raise RuntimeError(f"{name} S1/S2 stage incomplete: {folder}")
+            if enqueue:
+                enqueue(folder)
     print("Completed S1/S2:", name, flush=True)
 
 
@@ -1305,6 +1433,17 @@ def pending_windows(root, names, args):
             record = json.loads(s1s2_marker.read_text())
             if record["oss_prefix"] != args.oss_prefix:
                 raise RuntimeError("S1/S2 upload marker belongs to a different OSS destination")
+        receipts = root / "period_uploads" / name
+        if receipts.exists():
+            if not args.period_uploads:
+                raise RuntimeError("Partial period uploads exist; resume with --period-uploads")
+            for record in receipts.glob("*.json"):
+                folder = directory / "layers" / record.stem
+                if not (folder / "completed").is_file():
+                    raise RuntimeError(f"Missing period checkpoint for {record}")
+                expected = args.oss_prefix.rstrip("/") + f"/windows/default/{name}/layers/{record.stem}/"
+                if json.loads(record.read_text())["remote"] != expected:
+                    raise RuntimeError("Period destination mismatch")
         yield name
 
 
@@ -1357,9 +1496,12 @@ class WindowRetries:
         return None
 
 
-def windows_ready_for_landsat(root, queue, include_s1s2, basin_shp=None):
+def windows_ready_for_landsat(root, queue, include_s1s2, basin_shp=None, uploads=None):
     def materialize(name):
         if include_s1s2:
+            if uploads:
+                with uploads.producer(name) as enqueue:
+                    return materialize_s1s2(root, name, basin_shp, enqueue)
             if basin_shp:
                 return materialize_s1s2(root, name, basin_shp)
             return materialize_s1s2(root, name)
@@ -1406,7 +1548,11 @@ def main():
     parser.add_argument("--landsat-cache-gib", type=float, default=16,
                         help="Shared Landsat cache size in GiB (0 disables reuse across uploads with --cleanup)")
     parser.add_argument("--landsat-m2m-window", action="store_true")
+    parser.add_argument("--period-uploads", action="store_true",
+                        help="Upload each completed period and reclaim its local TIFF")
     args = parser.parse_args()
+    if args.period_uploads and not (args.cleanup and args.oss_prefix and args.s1s2):
+        parser.error("--period-uploads requires --cleanup --oss-prefix --s1s2")
     if args.landsat_m2m_window and not args.landsat_m2m:
         parser.error("--landsat-m2m-window requires --landsat-m2m")
     if args.landsat_workers < 1:
@@ -1440,7 +1586,10 @@ def main():
                 service.cache / "source_tiles", int(args.landsat_cache_gib * 2**30)
             )
         pending = WindowRetries(root, pending_windows(root, names, args))
-        with closing(windows_ready_for_landsat(root, pending, args.s1s2, args.basin_shp)) as ready:
+        with ExitStack() as stack:
+            uploads = stack.enter_context(PeriodUploads(root, args.oss_prefix)) if args.period_uploads else None
+            ready = stack.enter_context(closing(windows_ready_for_landsat(
+                root, pending, args.s1s2, args.basin_shp, uploads)))
             for name in ready:
                 directory = root / "windows/default" / name
                 done = root / "done_all" / (name + ".json")
@@ -1448,11 +1597,19 @@ def main():
                 stage = "landsat"
                 try:
                     with stage_timing(name, stage):
-                        materialize_landsat(service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
+                        params = (service, root, name, args.tile_size, args.max_scenes, args.landsat_workers)
+                        if uploads:
+                            with uploads.producer(name) as enqueue:
+                                materialize_landsat(*params, enqueue=enqueue)
+                        else:
+                            materialize_landsat(*params)
                     if args.oss_prefix:
                         stage = "oss_upload"
                         with stage_timing(name, stage):
-                            remote = upload_window(root, name, args.oss_prefix)
+                            if uploads:
+                                remote = uploads.submit(uploads.finalize, name).result()
+                            else:
+                                remote = upload_window(root, name, args.oss_prefix)
                 except TRANSIENT as exc:
                     pending.defer(name, stage, exc)
                     continue

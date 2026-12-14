@@ -21,7 +21,7 @@ mkdir -p "$dataset/logs"
 nohup .venv/bin/python -u scripts/basin_cdse_batch.py \
   --root "$dataset" --oss-prefix oss://olmoearth/camels_us_2025_v1 \
   --basin-shp "$PWD/data/hcdn_s1s2_2025/source/HCDN_nhru_final_671.shp" \
-  --s1s2 --landsat-m2m --landsat-m2m-window --landsat-cache-gib 24 --cleanup \
+  --s1s2 --landsat-m2m --landsat-m2m-window --landsat-cache-gib 24 --cleanup --period-uploads \
   >> "$dataset/logs/batch_landsat_m2m_repository.log" 2>&1 < /dev/null &
 echo "$!" > "$dataset/logs/batch.pid"
 tail -n 40 -f "$dataset/logs/batch_landsat_m2m_repository.log"
@@ -51,6 +51,22 @@ fails, the full-band path uses up to two concurrent downloads and caches them
 under `cache/landsat_cdse/m2m_scenes/`. The cache budget is applied during
 full-band processing. Cache and eviction counters are kept in
 `cache/landsat_cdse/m2m_cache_stats.json`.
+
+With `--period-uploads --s1s2 --cleanup --oss-prefix ...`, one OSS thread
+serves both Sentinel windows and Landsat, with at most two queued jobs.
+Use the same command on restart. Keep the dataset root, item groups, prefix
+and local `period_uploads/<window>/<layer>.json` receipts intact. Each receipt
+is committed atomically after a successful sync and before local TIFF removal.
+Missing receipts trigger upload from completed local files. Missing TIFFs
+without receipts stop the run. This mode expects the CAMELS single multiband
+TIFF per layer and period. No remote TIFF readback is required.
+
+Only consume windows after final metadata sync and a `done_all` marker.
+Individual OSS layers can appear earlier. The final manifest includes sizes
+of already removed TIFFs. Use the same prefix exclusively for this run, since
+retries can overwrite existing objects. Transient upload errors follow the
+window retry schedule. The ordinary whole-window path remains available
+for datasets without pending period uploads.
 
 Finished uploads are skipped using `done_all/`. A matching `done_s1s2/` marker
 allows Landsat to be added to the existing OSS window without redoing S1/S2.

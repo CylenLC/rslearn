@@ -760,3 +760,114 @@ def test_delayed_retry_exhaustion(tmp_path, monkeypatch):
 def test_subprocess_error_classification(msg, exc):
     with pytest.raises(exc):
         batch.run([batch.sys.executable, "-c", f"raise RuntimeError({msg!r})"])
+
+
+@pytest.mark.parametrize("cut", ["upload", "receipt", "deleted"])
+def test_landsat_interrupt_resume(tmp_path, monkeypatch, cut):
+    """Exercise the actual period writer and restart at every commit boundary."""
+    import json
+    from pathlib import Path
+
+    name = "hru_1"
+    prefix = "oss://test/periods"
+    directory = tmp_path / "windows/default" / name
+    layer = directory / "layers/landsat"
+    tif = layer / batch.BAND_DIR / "geotiff.tif"
+    batch.atomic_json(directory / "metadata.json", {
+        "bounds": [50000, -450000, 50003, -449997],
+        "projection": {"crs": "EPSG:32618", "x_resolution": 10, "y_resolution": -10}})
+    batch.atomic_json(directory / "items.json", [
+        {"layer_name": "sentinel2_l2a", "group_time_ranges": [["a", "b"]]}])
+    svc = Mock(native_window=False, native_cache_bytes=1)
+    svc.scenes.return_value = [{"id": "scene"}]
+    read = Mock(return_value=np.ones((11, 3, 3), dtype="uint16"))
+    monkeypatch.setattr(batch, "native_scene_on_grid", read)
+    remote = {}
+    attempts = []
+    def oss(command):
+        folder = Path(command[2])
+        if folder == layer:
+            attempts.append(folder)
+            if cut == "upload" and len(attempts) == 1:
+                raise batch.TemporaryFailure("HTTP 500")
+        for path in folder.rglob("*"):
+            if path.is_file():
+                remote[str(path.relative_to(directory))] = path.read_bytes()
+
+    monkeypatch.setattr(batch, "run", oss)
+    def materialize(u):
+        with u.producer(name) as enqueue:
+            batch.materialize_landsat(svc, tmp_path, name, 512, 20, 4, enqueue=enqueue)
+
+    with batch.PeriodUploads(tmp_path, prefix) as u:
+        receipt = u.receipt(name, "landsat")
+        if cut == "receipt":
+            original = Path.unlink
+            def interrupt(path, *args, **kwargs):
+                if path == tif:
+                    assert receipt.is_file()
+                    raise InterruptedError()
+                return original(path, *args, **kwargs)
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "unlink", interrupt)
+                with pytest.raises(InterruptedError):
+                    materialize(u)
+        elif cut == "upload":
+            with pytest.raises(batch.TemporaryFailure):
+                materialize(u)
+        else:
+            materialize(u)
+    assert receipt.exists() == (cut != "upload")
+    assert tif.exists() == (cut != "deleted")
+    with batch.PeriodUploads(tmp_path, prefix) as u:
+        materialize(u)
+        u.submit(u.finalize, name).result()
+    assert len(attempts) == (2 if cut == "upload" else 1)
+    assert read.call_count == 1 and not tif.exists()
+    manifest = json.loads(remote["upload_manifest.json"])
+    assert manifest == [{"path": p, "bytes": len(remote[p])}
+                        for p in sorted(remote, key=Path) if p != "upload_manifest.json"]
+    with batch.PeriodUploads(tmp_path, "oss://other") as u:
+        with pytest.raises(RuntimeError, match="mismatch"):
+            materialize(u)
+    receipt.unlink()
+    with batch.PeriodUploads(tmp_path, prefix) as u:
+        with pytest.raises(RuntimeError, match="Missing raster"):
+            materialize(u)
+
+
+def test_sentinel_periods_resume_and_finalize(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    name = "hru_1"
+    directory = tmp_path / "windows/default" / name
+    layers = ["sentinel1", "sentinel2_l2a"]
+    batch.atomic_json(directory / "items.json", [
+        {"layer_name": layer, "serialized_item_groups": [[]]} for layer in layers])
+    synced = []
+    threads = set()
+
+    def run(command, on_output=None):
+        if command[0] == "ossutil":
+            assert "--force" in command
+            threads.add(get_ident())
+            synced.append(Path(command[2]).name)
+        elif on_output:
+            for layer in layers:
+                folder = directory / "layers" / layer
+                if not (folder / "completed").exists():
+                    batch.atomic_json(folder / "bands/metadata.json", {})
+                    (folder / "bands/geotiff.tif").write_bytes(b"test")
+                    (folder / "completed").touch()
+                on_output("Completed " + layer)
+
+    monkeypatch.setattr(batch, "run", run)
+    with batch.PeriodUploads(tmp_path, "oss://test") as u:
+        assert u.jobs.maxsize == 2
+        for _ in range(2):
+            with u.producer(name) as enqueue:
+                batch.materialize_s1s2(tmp_path, name, enqueue=enqueue)
+        u.submit(u.finalize, name).result()
+    assert synced == layers + [name]
+    assert len(threads) == 1 and get_ident() not in threads
+    assert not list(directory.rglob("*.tif"))
