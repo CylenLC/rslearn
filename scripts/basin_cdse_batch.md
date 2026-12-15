@@ -268,3 +268,13 @@ work drains. After investigating, remove only the affected key from the JSON
 while the batch is stopped to re-enable that window. Unknown failures, invalid
 configuration and local storage errors still stop the run. Only successful OSS
 uploads permit marking a window done and deleting its local layers.
+
+### M2M HTTP 403
+
+A forbidden authenticated M2M API call clears the session key and retries the
+same call once after login. A 403 on login or on the second request defers the
+window through the existing 15/30/60 minute schedule. Look for
+`M2MForbidden` in `window_retries.json`. This also applies to prefetched
+requests. API access failures do not trigger whole-band fallback. Repeated
+denials may require account or service investigation. Restarting the process
+does not reset persisted retry limits.

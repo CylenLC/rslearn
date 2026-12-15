@@ -227,7 +227,34 @@ class Services:
                 ]
         return result, received, hits, misses
 
-    def api(self, endpoint, payload, reauthenticated=False):
+    def api(self, endpoint, payload):
+        renewed = False
+        for attempt in range(2):
+            try:
+                j = self._api_request(endpoint, payload)
+            except HTTPStatusError as exc:
+                if exc.status_code != 403:
+                    raise
+                operation = "login-token" if self.m2m_auth is None else endpoint
+                self.m2m_auth = None
+                if attempt or operation == "login-token":
+                    print(f"M2M {operation}: HTTP 403, deferring window", flush=True)
+                    raise M2MForbidden(f"M2M {operation}: HTTP 403") from None
+                print(f"M2M {endpoint}: HTTP 403, refreshing session once", flush=True)
+                renewed = True
+                continue
+            code = j.get("errorCode")
+            if code in ("AUTH_EXPIRED", "AUTH_INVALID", "AUTH_UNAUTHORIZED") and not attempt:
+                print(f"Retrying M2M {endpoint} after renewing authentication ({code})", flush=True)
+                self.m2m_auth = None
+                continue
+            if code:
+                raise M2MError(endpoint, code, j.get("errorMessage"))
+            if renewed:
+                print(f"M2M {endpoint}: recovered after HTTP 403", flush=True)
+            return j["data"]
+
+    def _api_request(self, endpoint, payload):
         if self.m2m_auth is None:
             j = http("POST", M2M + "login-token", operation="M2M login-token", json={
                 "username": os.environ["M2M_USERNAME"],
@@ -236,15 +263,8 @@ class Services:
             if j.get("errorCode") or not j.get("data"):
                 raise RuntimeError("M2M login failed; check token and account authorization")
             self.m2m_auth = j["data"]
-        j = http("POST", M2M + endpoint, operation=f"M2M {endpoint}", json=payload,
+        return http("POST", M2M + endpoint, operation=f"M2M {endpoint}", json=payload,
                  headers={"X-Auth-Token": self.m2m_auth}).json()
-        if j.get("errorCode") in ("AUTH_EXPIRED", "AUTH_INVALID", "AUTH_UNAUTHORIZED") and not reauthenticated:
-            print(f"Retrying M2M {endpoint} after renewing authentication ({j['errorCode']})", flush=True)
-            self.m2m_auth = None
-            return self.api(endpoint, payload, reauthenticated=True)
-        if j.get("errorCode"):
-            raise M2MError(endpoint, j["errorCode"], j.get("errorMessage"))
-        return j["data"]
 
     def product_filter(self, dataset, *, stale=None):
         path = self.cache / "m2m_filters" / f"{dataset}.json"
@@ -933,6 +953,8 @@ def native_window_on_grid(service, product, crs, transform, height, width, *,
             print(f"M2M window {product} elapsed={time.monotonic()-started:.1f}s"
                   f" cached_bands={len(cached)}/{len(BANDS)} prefetched_headers={opened}", flush=True)
             return result
+        except M2MForbidden:
+            raise
         except (RuntimeError, rasterio.errors.RasterioError, KeyError) as exc:
             if attempt == 0:
                 print(f"M2M window refresh {product}: {type(exc).__name__}", flush=True)
@@ -1033,6 +1055,8 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
                     scenes, first_links = future.result()
                     print(f"M2M period prefetch {name} {index+1} wait={time.monotonic()-started:.3f}s",
                           flush=True)
+                except M2MForbidden:
+                    raise
                 except Exception as exc:
                     print(f"M2M period prefetch failed: {type(exc).__name__}; retrying inline",
                           flush=True)
@@ -1106,6 +1130,10 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
 
 class TemporaryFailure(RuntimeError):
     """Retryable window failure with no raw URLs or credentials."""
+
+
+class M2MForbidden(TemporaryFailure):
+    """M2M refused login or refused an API call after session renewal."""
 
 
 def run(command, on_output=None):

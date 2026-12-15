@@ -937,3 +937,63 @@ def test_completion_order_reserves_only_two_waiting_slots(tmp_path, monkeypatch)
         assert sorted(started) == ["a", "b", "c"]
         assert list(q.fresh) == ["d", "e"]
         assert sorted(ready) == list("bcde")
+
+
+@pytest.mark.parametrize("case", ["recovered", "denied", "login", "other"])
+def test_m2m_http_forbidden(tmp_path, monkeypatch, capsys, case):
+    svc = batch.Services(tmp_path)
+    monkeypatch.setenv("M2M_USERNAME", "test-user")
+    monkeypatch.setenv("M2M_TOKEN", "private-token")
+    calls = []
+    payload = {"datasetName": "landsat_ot_c2_l1"}
+    def request(method, url, **kwargs):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append(endpoint)
+        if endpoint == "login-token":
+            if case == "login":
+                raise batch.HTTPStatusError("login-token", 403)
+            value = "private-key-" + str(len(calls))
+        else:
+            assert kwargs["json"] == payload
+            assert kwargs["headers"]["X-Auth-Token"] == "private-key-" + str(len(calls)-1)
+            if case == "other":
+                raise batch.HTTPStatusError(endpoint, 400)
+            if len(calls) == 2 or case == "denied":
+                raise batch.HTTPStatusError(endpoint, 403)
+            value = {"results": []}
+        response = Mock()
+        response.json.return_value = {"data": value}
+        return response
+
+    monkeypatch.setattr(batch, "http", request)
+    if case == "recovered":
+        assert svc.api("scene-search", payload) == {"results": []}
+    elif case == "other":
+        with pytest.raises(batch.HTTPStatusError):
+            svc.api("scene-search", payload)
+    else:
+        with pytest.raises(batch.TemporaryFailure) as exc:
+            svc.api("scene-search", payload)
+        assert svc.m2m_auth is None
+        q = batch.WindowRetries(tmp_path, [])
+        q.defer("hru_1", "landsat", exc.value)
+        assert q.records["hru_1"]["reason"] == "M2MForbidden"
+        assert "hru_1" in batch.WindowRetries(tmp_path, ["hru_1"]).waiting
+    expected = {"login": 1, "other": 2}.get(case, 4)
+    assert calls == (["login-token", "scene-search"] * 2)[:expected]
+    assert "private-" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_m2m_denial_never_downloads_full_bands(prefetch):
+    service = Mock()
+    service.cached_native_bands.return_value = {}
+    denied = batch.M2MForbidden("M2M scene-search: HTTP 403")
+    service.native_links.side_effect = denied
+    future = batch.Future()
+    future.set_exception(denied)
+    with pytest.raises(batch.M2MForbidden):
+        batch.native_window_on_grid(service, "product", None, None, 2, 2,
+                                    prefetched=future if prefetch else None)
+    assert service.native_links.call_count == int(not prefetch)
+    service.native_bands.assert_not_called()
