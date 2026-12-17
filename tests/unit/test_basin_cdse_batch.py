@@ -997,3 +997,43 @@ def test_m2m_denial_never_downloads_full_bands(prefetch):
                                     prefetched=future if prefetch else None)
     assert service.native_links.call_count == int(not prefetch)
     service.native_bands.assert_not_called()
+
+
+def test_usgs_fallback_selection(tmp_path, monkeypatch):
+    svc = batch.Services(tmp_path)
+    period = ["2025-02-05T00:00:00+00:00", "2025-03-07T00:00:00+00:00"]
+    gt = "LC08_L1GT_021030_20250211_20250215_02_T2"
+    tp = gt.replace("L1GT", "L1TP").replace("T2", "T1")
+    products = [gt, tp, gt.replace("20250211", "20250307"), gt.replace("L1GT", "L1GS")]
+    api = Mock(return_value={"results": [{"displayId": p} for p in products]})
+    monkeypatch.setattr(svc, "api", api)
+    assert svc.fallback_products((0, 0, 1, 1), period, set()) == [tp, gt]
+    assert svc.fallback_products((0, 0, 1, 1), period, {tp}) == [gt]
+    assert api.call_args.args[1]["sceneFilter"]["acquisitionFilter"]["end"] == "2025-03-06"
+
+
+@pytest.mark.parametrize("primary,valid", [(False, True), (True, True), (False, False)])
+def test_zero_coverage_fallback(tmp_path, monkeypatch, primary, valid):
+    import json
+    w = tmp_path / "windows/default/test"
+    batch.atomic_json(w / "metadata.json", {
+        "bounds": [50000, -450000, 50003, -449997],
+        "projection": {"crs": "EPSG:32618", "x_resolution": 10, "y_resolution": -10}})
+    batch.atomic_json(w / "items.json", [
+        {"layer_name": "sentinel2_l2a", "group_time_ranges": [["a", "b"]]}])
+    svc = Mock(native_window=True, native_cache_bytes=1, cache=tmp_path)
+    svc.scenes.return_value = [{"id": "empty"}] if primary else []
+    gt = "LC08_L1GT_021030_20250211_20250215_02_T2"
+    svc.fallback_products.return_value = [gt]
+    def read(service, product, *args, **kwargs):
+        return np.full((11, 3, 3), int(valid and product == gt), dtype="uint16")
+    monkeypatch.setattr(batch, "native_window_on_grid", read)
+    if not valid:
+        with pytest.raises(batch.TemporaryFailure):
+            batch.materialize_landsat(svc, tmp_path, "test", 512, 20, 4)
+        assert not (w / "layers/landsat/completed").exists()
+        return
+    batch.materialize_landsat(svc, tmp_path, "test", 512, 20, 4)
+    report = json.loads((w / "landsat_provenance.json").read_text())[0]
+    assert report["valid_fraction"] == 1
+    assert report["scenes"][0]["processing_level"] == "L1GT"

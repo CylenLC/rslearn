@@ -585,6 +585,46 @@ class Services:
         atomic_json(path, features)
         return features
 
+    def fallback_products(self, bbox, period, attempted):
+        """Search USGS directly for same-period terrain-corrected products."""
+        west, south, east, north = bbox
+        start, end = map(stamp, period)
+        first = start.date().isoformat()
+        last = (end - timedelta(microseconds=1)).date().isoformat()
+        query = {
+            "datasetName": "landsat_ot_c2_l1", "maxResults": 100,
+            "sceneFilter": {
+                "acquisitionFilter": {"start": first, "end": last},
+                "spatialFilter": {"filterType": "mbr",
+                                  "lowerLeft": {"longitude": west, "latitude": south},
+                                  "upperRight": {"longitude": east, "latitude": north}},
+            },
+        }
+        target = box(*bbox)
+        ranked = {}
+        while True:
+            page = self.api("scene-search", query)
+            for item in page.get("results") or []:
+                product = item["displayId"]
+                if product in attempted or not re.fullmatch(
+                    r"LC0[89]_L1(?:TP|GT)_\d{6}_\d{8}_\d{8}_02_T[12]", product
+                ):
+                    continue
+                day = product.split("_")[3]
+                if not first.replace("-", "") <= day <= last.replace("-", ""):
+                    continue
+                footprint = item.get("spatialCoverage")
+                area = shape(footprint).intersection(target).area if footprint else 0
+                cloud = item.get("cloudCover")
+                ranked[product] = ("_L1GT_" in product, product.endswith("_T2"),
+                                   -round(area / target.area, 4),
+                                   cloud if cloud is not None and cloud >= 0 else 100, product)
+            offset = page.get("nextRecord")
+            if not offset or int(offset) <= query.get("startingNumber", 1):
+                break
+            query["startingNumber"] = int(offset)
+        return sorted(ranked, key=ranked.get)
+
     def process(self, scene, bands, crs, transform, window, *, session=None):
         box = window_bounds(window, transform)
         date = stamp(scene["properties"]["datetime"])
@@ -1104,12 +1144,38 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
                 if covered.all():
                     break
         coverage = float((mosaic > 0).all(axis=0).mean())
+        fallback = None
+        if coverage == 0 and native_cache_bytes is not None:
+            attempted = {x["id"] for x in scenes[:max_scenes]}
+            fallback = service.fallback_products(bbox, period, attempted)
+            print(f"USGS fallback {name} {period}: primary={len(scenes)} "
+                  f"additional={len(fallback)}", flush=True)
+            for product in fallback[:max_scenes]:
+                if getattr(service, "native_window", False):
+                    array = native_window_on_grid(service, product, crs, transform,
+                                                  height, width, covered=covered)
+                else:
+                    paths = service.native_bands(product, native_cache_bytes)
+                    array = native_scene_on_grid(paths, crs, transform, height, width)
+                added = first_valid_mosaic(mosaic, array)
+                if added:
+                    used.append({"id": product, "pixels": added, "source": "usgs_m2m_original_dn",
+                                 "selection": "usgs_zero_coverage_fallback",
+                                 "processing_level": product.split("_")[1],
+                                 "tier": product.split("_")[-1]})
+                covered = (mosaic > 0).all(axis=0)
+                coverage = float(covered.mean())
+                print(f"USGS fallback {product}: added={added} coverage={coverage:.6f}", flush=True)
+                if covered.all():
+                    break
         if coverage == 0:
-            raise RuntimeError(f"No valid Landsat data for {name} period {period}; input retained")
+            raise NoLandsatCoverage(f"No valid Landsat data for {name} period {period}; input retained")
         # Partial coverage is recorded; never claim an all-valid period.
         p = {"protocol": PROTOCOL, "period": period, "scenes": used,
              "valid_fraction": coverage, "candidate_count": len(scenes),
              "max_scenes": max_scenes, "resampling": "nearest", "all_bands_grid_m": 10}
+        if fallback is not None:
+            p["fallback_candidate_count"] = len(fallback)
         raster_dir = layer_dir / BAND_DIR
         write_tif(raster_dir / "geotiff.tif", mosaic, crs, transform)
         atomic_json(raster_dir / "metadata.json", {
@@ -1130,6 +1196,10 @@ def _materialize_periods(service, root, name, tile_size, max_scenes, workers, po
 
 class TemporaryFailure(RuntimeError):
     """Retryable window failure with no raw URLs or credentials."""
+
+
+class NoLandsatCoverage(TemporaryFailure):
+    """Retry an empty period without publishing missing pixels as observations."""
 
 
 class M2MForbidden(TemporaryFailure):

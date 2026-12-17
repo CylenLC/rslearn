@@ -206,7 +206,7 @@ is not automatically uploaded.
 - Composite the first scene valid in all 11 bands at a location. Scene selection
   uses scene cloud metadata, not a per-pixel cloud mask. Clouds and snow may remain.
 - Default maximum 20 candidates per period; adjust `--max-scenes` if needed.
-  A zero-coverage period stops the job without cleanup. Partial coverage is recorded
+  Zero coverage after fallback defers the window. Partial coverage is recorded
   and retained as DN=0 NoData; inference must handle it explicitly.
 - All 11 output bands use the window's 10 m grid, like the original rslearn example;
   this does not add native spatial detail. The model input adapter is responsible
@@ -278,3 +278,13 @@ window through the existing 15/30/60 minute schedule. Look for
 requests. API access failures do not trigger whole-band fallback. Repeated
 denials may require account or service investigation. Restarting the process
 does not reset persisted retry limits.
+
+### Empty Landsat windows
+
+When the primary selection yields zero valid pixels, M2M mode searches USGS
+directly over the same window and UTC acquisition dates (exclusive end).
+It tries additional Collection 2 L1TP products before L1GT, up to the configured
+scene limit per pass. L1GT Tier 2 can have lower geolocation accuracy.
+Check the product IDs, processing level, tier and valid_fraction in provenance.
+Existing nonzero periods retain their original selection. Zero coverage after
+fallback enters delayed retries without uploading an empty raster.
